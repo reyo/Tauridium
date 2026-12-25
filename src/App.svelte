@@ -386,6 +386,12 @@
   const activeService = $derived(
     services.find((s) => s.id === activeId) ?? null,
   );
+  const hasNativeSignalService = $derived(
+    services.some((s) => isNativeSignalService(s) && s.isEnabled !== false),
+  );
+  const signalActive = $derived(
+    view === "service" && isNativeSignalService(activeService),
+  );
   const sorted = $derived(orderedBySavedIds(services, appSettings.serviceOrder));
   const sortedWorkspaces = $derived(
     orderedBySavedIds(workspaces, appSettings.workspaceOrder),
@@ -2994,11 +3000,19 @@
       {row}
     />
 
-    <section class="stage" class:native-service={view === "service" && isNativeSignalService(activeService)}>
+    <section class="stage" class:native-service={signalActive}>
+      {#if hasNativeSignalService}
+        <div class="signal-host" class:signal-hidden={!signalActive}>
+          <SignalView
+            active={signalActive}
+            confirmUnlink={() => confirmAsk("Unlink this Signal device and delete its local Signal database?")}
+          />
+        </div>
+      {/if}
       {#if view === "service"}
         {#if activeService}
           {#if isNativeSignalService(activeService)}
-            <SignalView confirmUnlink={() => confirmAsk("Unlink this Signal device and delete its local Signal database?")} />
+            <!-- Rendered in persistent .signal-host above -->
           {:else if serviceLoadError}
             <div class="placeholder">
               <h2>{serviceLabel(activeService)}</h2>
@@ -3373,6 +3387,8 @@
 
   .stage { display: grid; place-items: center; overflow: auto; }
   .stage.native-service { display: flex; overflow: hidden; min-height: 0; min-width: 0; }
+  .signal-host { display: flex; flex: 1; width: 100%; height: 100%; min-height: 0; min-width: 0; }
+  .signal-host.signal-hidden { display: none; }
   .placeholder { text-align: center; color: var(--muted); display: flex; flex-direction: column; align-items: center; gap: 12px; }
   .placeholder .spinner {
     width: 32px; height: 32px; border-radius: 50%;

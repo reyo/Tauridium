@@ -1,19 +1,21 @@
-use super::meta::{extract_registration_password, SignalMeta};
+use super::meta::{build_push_service, SignalMeta};
 use super::types::{encode_thread_id, SignalSyncProgressEvent, EVENT_SYNC_PROGRESS};
 use base64::Engine;
+use futures::StreamExt;
 use libsignal_message_backup::backup::frame_to_json_string;
 use libsignal_message_backup::frame::{FileReaderFactory, FramesReader};
 use libsignal_message_backup::key::MessageBackupKey;
 use libsignal_message_backup::parse::VarintDelimitedReader;
-use presage::libsignal_service::configuration::SignalServers;
+use presage::libsignal_service::configuration::Endpoint;
 use presage::libsignal_service::content::{
     Content, ContentBody, DataMessage, Metadata, SyncMessage,
 };
 use presage::libsignal_service::libsignal_account_keys::BackupKey;
+use presage::libsignal_service::proto::attachment_pointer::AttachmentIdentifier;
 use presage::libsignal_service::proto::sync_message::{self, Content as SyncContent};
-use presage::libsignal_service::proto::GroupContextV2;
+use presage::libsignal_service::proto::{AttachmentPointer, GroupContextV2};
 use presage::libsignal_service::protocol::{Aci, ServiceId};
-use presage::libsignal_service::push_service::DEFAULT_DEVICE_ID;
+use presage::libsignal_service::push_service::{HttpAuthOverride, PushService, DEFAULT_DEVICE_ID};
 use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
 use presage::manager::Registered;
 use presage::model::contacts::Contact;
@@ -23,6 +25,7 @@ use presage_store_sqlite::SqliteStore;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, EventTarget};
@@ -31,7 +34,6 @@ use uuid::Uuid;
 
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(180);
 const POLL_WINDOW_SECS: u64 = 45;
-const SIGNAL_UA: &str = concat!("Tauridium/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -60,25 +62,6 @@ fn emit_progress(app: &AppHandle, stage: &str, detail: Option<String>) {
             detail,
         },
     );
-}
-
-fn service_base_url(servers: SignalServers) -> &'static str {
-    match servers {
-        SignalServers::Production => "https://chat.signal.org",
-        SignalServers::Staging => "https://chat.staging.signal.org",
-    }
-}
-
-fn cdn_base_url(servers: SignalServers, cdn: u32) -> Option<&'static str> {
-    match (servers, cdn) {
-        (SignalServers::Production, 0) => Some("https://cdn.signal.org"),
-        (SignalServers::Production, 2) => Some("https://cdn2.signal.org"),
-        (SignalServers::Production, 3) => Some("https://cdn3.signal.org"),
-        (SignalServers::Staging, 0) => Some("https://cdn-staging.signal.org"),
-        (SignalServers::Staging, 2) => Some("https://cdn2-staging.signal.org"),
-        (SignalServers::Staging, 3) => Some("https://cdn3-staging.signal.org"),
-        _ => None,
-    }
 }
 
 fn json_u64(value: Option<&Value>) -> Option<u64> {
@@ -154,29 +137,9 @@ fn backup_contact_display_name(contact: &Value) -> String {
 }
 
 async fn poll_transfer_archive(
-    manager: &SignalManager<SqliteStore, Registered>,
+    push_service: &PushService,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<Option<(u32, String)>, String> {
-    let reg = manager.registration_data();
-    let Some(password) = extract_registration_password(manager) else {
-        return Ok(None);
-    };
-    let aci = reg.service_ids.aci().service_id_string();
-    let device_id: u32 = reg.device_id.unwrap_or(u8::from(*DEFAULT_DEVICE_ID) as u32);
-    let username = if device_id > 1 {
-        format!("{aci}.{device_id}")
-    } else {
-        aci
-    };
-
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(POLL_WINDOW_SECS + 15))
-        .user_agent(SIGNAL_UA)
-        .build()
-        .map_err(|error| format!("Unable to create Signal transfer client: {error}"))?;
-
-    let base = service_base_url(reg.signal_servers);
     let deadline = Instant::now() + TRANSFER_TIMEOUT;
 
     while Instant::now() < deadline {
@@ -187,15 +150,19 @@ async fn poll_transfer_archive(
             .saturating_duration_since(Instant::now())
             .as_secs()
             .clamp(5, POLL_WINDOW_SECS);
-        let url = format!("{base}/v1/devices/transfer_archive?timeout={remaining}");
+        let path = format!("/v1/devices/transfer_archive?timeout={remaining}");
 
-        let req_fut = client
-            .get(&url)
-            .basic_auth(&username, Some(&password))
-            .send();
+        let request = push_service
+            .request(
+                reqwest::Method::GET,
+                Endpoint::service(path),
+                HttpAuthOverride::NoOverride,
+            )
+            .map_err(|error| format!("Unable to prepare transfer archive request: {error}"))?;
+
         let response = tokio::select! {
             _ = shutdown_rx.changed() => return Ok(None),
-            res = req_fut => res.map_err(|error| format!("Transfer archive poll failed: {error}"))?,
+            res = request.send() => res.map_err(|error| format!("Transfer archive poll failed: {error}"))?,
         };
 
         let status = response.status();
@@ -231,26 +198,23 @@ async fn poll_transfer_archive(
 }
 
 async fn download_archive_to_file(
-    servers: SignalServers,
+    push_service: &PushService,
     cdn: u32,
     key: &str,
     dest: &Path,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let base = cdn_base_url(servers, cdn)
-        .ok_or_else(|| format!("Unsupported Signal CDN number: {cdn}"))?;
-    let url = format!("{base}/attachments/{key}");
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(180))
-        .user_agent(SIGNAL_UA)
-        .build()
-        .map_err(|error| format!("Unable to build Signal CDN client: {error}"))?;
+    let request = push_service
+        .request(
+            reqwest::Method::GET,
+            Endpoint::cdn(cdn, format!("attachments/{key}")),
+            HttpAuthOverride::Unidentified,
+        )
+        .map_err(|error| format!("Unable to prepare Signal CDN download: {error}"))?;
 
-    let req_fut = client.get(&url).send();
     let response = tokio::select! {
         _ = shutdown_rx.changed() => return Err("History transfer cancelled".to_string()),
-        res = req_fut => res.map_err(|error| format!("Unable to download Signal history archive: {error}"))?,
+        res = request.send() => res.map_err(|error| format!("Unable to download Signal history archive: {error}"))?,
     };
     if !response.status().is_success() {
         return Err(format!(
@@ -259,18 +223,25 @@ async fn download_archive_to_file(
         ));
     }
 
-    let bytes_fut = response.bytes();
-    let bytes = tokio::select! {
+    let mut file = std::fs::File::create(dest)
+        .map_err(|error| format!("Unable to create Signal history staging file: {error}"))?;
+    let mut stream = response.bytes_stream();
+    while let Some(chunk_res) = tokio::select! {
         _ = shutdown_rx.changed() => return Err("History transfer cancelled".to_string()),
-        res = bytes_fut => res.map_err(|error| format!("Unable to read Signal history archive: {error}"))?,
-    };
-    std::fs::write(dest, &bytes)
-        .map_err(|error| format!("Unable to stage Signal history archive: {error}"))?;
+        item = stream.next() => item,
+    } {
+        let chunk = chunk_res
+            .map_err(|error| format!("Unable to read Signal history archive stream: {error}"))?;
+        file.write_all(&chunk)
+            .map_err(|error| format!("Unable to write Signal history archive chunk: {error}"))?;
+    }
+    file.flush()
+        .map_err(|error| format!("Unable to flush Signal history archive: {error}"))?;
     Ok(())
 }
 
 /// Downloads, decrypts, and imports the primary phone's Link-and-Sync chat history archive
-/// (messages, contacts, pinned conversations, archived flags, and read states).
+/// using Signal's pinned `PushService` transport.
 pub(crate) async fn import_link_and_sync_history(
     app: &AppHandle,
     signal_dir: &Path,
@@ -279,13 +250,15 @@ pub(crate) async fn import_link_and_sync_history(
     meta: &mut SignalMeta,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> Result<Option<HistoryImportStats>, String> {
+    let push_service = build_push_service(manager)?;
+
     emit_progress(
         app,
         "waiting_history",
         Some("Waiting for phone to upload chat history…".to_string()),
     );
 
-    let Some((cdn, key)) = poll_transfer_archive(manager, shutdown_rx).await? else {
+    let Some((cdn, key)) = poll_transfer_archive(&push_service, shutdown_rx).await? else {
         emit_progress(app, "idle", None);
         return Ok(None);
     };
@@ -299,14 +272,8 @@ pub(crate) async fn import_link_and_sync_history(
     std::fs::create_dir_all(signal_dir)
         .map_err(|error| format!("Unable to create Signal directory: {error}"))?;
     let tmp_path = signal_dir.join("transfer.tmp");
-    let download_result = download_archive_to_file(
-        manager.registration_data().signal_servers,
-        cdn,
-        &key,
-        &tmp_path,
-        shutdown_rx,
-    )
-    .await;
+    let download_result =
+        download_archive_to_file(&push_service, cdn, &key, &tmp_path, shutdown_rx).await;
     if let Err(error) = download_result {
         let _ = std::fs::remove_file(&tmp_path);
         emit_progress(app, "idle", None);
@@ -434,13 +401,14 @@ async fn import_recipient(
             return;
         };
         let service_id: ServiceId = Aci::from(uuid).into();
-        let thread_id = encode_thread_id(&Thread::Contact(service_id));
+        let thread = Thread::Contact(service_id);
+        let thread_id = encode_thread_id(&thread);
         if contact
             .get("blocked")
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
-            meta.blocked.insert(thread_id.clone());
+            let _ = store.set_blocked(&thread, true).await;
         }
         if contact
             .get("visibility")
@@ -451,9 +419,6 @@ async fn import_recipient(
         }
 
         let name = backup_contact_display_name(contact);
-        if !name.is_empty() {
-            meta.profile_names.insert(uuid.to_string(), name.clone());
-        }
         let existing = store.contact_by_id(&service_id).await.ok().flatten();
         if existing.is_none()
             || existing
@@ -496,13 +461,12 @@ async fn import_recipient(
         let Ok(master_key) = GroupMasterKeyBytes::try_from(master_key_vec.as_slice()) else {
             return;
         };
-        let thread_id = encode_thread_id(&Thread::Group(master_key));
         if group
             .get("blocked")
             .and_then(Value::as_bool)
             .unwrap_or(false)
         {
-            meta.blocked.insert(thread_id);
+            let _ = store.set_blocked(&Thread::Group(master_key), true).await;
         }
         recipients.insert(id, BackupRecipient::Group { master_key });
     }
@@ -547,6 +511,73 @@ fn import_chat(
     chats.insert(chat_id, thread);
 }
 
+fn parse_backup_attachments(std_msg: &Value) -> (Vec<AttachmentPointer>, Option<String>) {
+    let Some(raw_list) = std_msg.get("attachments").and_then(Value::as_array) else {
+        return (Vec::new(), None);
+    };
+    let mut pointers = Vec::new();
+    let mut fallback_label: Option<String> = None;
+
+    for item in raw_list {
+        let Some(ptr) = item.get("pointer") else {
+            continue;
+        };
+        let content_type = ptr
+            .get("contentType")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let file_name = ptr
+            .get("fileName")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
+        if let Some(loc) = ptr.get("locatorInfo") {
+            let cdn_key = loc
+                .get("transitCdnKey")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let cdn_number = json_u32(loc.get("transitCdnNumber"));
+            let key = json_bytes(loc.get("key")).filter(|k| !k.is_empty());
+            let digest = json_bytes(loc.get("encryptedDigest")).filter(|d| !d.is_empty());
+
+            if let (Some(cdn_key), Some(cdn_number), Some(key), Some(digest)) =
+                (cdn_key, cdn_number, key, digest)
+            {
+                pointers.push(AttachmentPointer {
+                    attachment_identifier: Some(AttachmentIdentifier::CdnKey(cdn_key.to_owned())),
+                    cdn_number: Some(cdn_number),
+                    key: Some(key),
+                    digest: Some(digest),
+                    size: json_u32(loc.get("size")),
+                    content_type,
+                    file_name,
+                    width: json_u32(ptr.get("width")),
+                    height: json_u32(ptr.get("height")),
+                    ..Default::default()
+                });
+                continue;
+            }
+        }
+
+        if fallback_label.is_none() {
+            fallback_label = Some(
+                if content_type
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with("image/"))
+                {
+                    "[Photo]".to_string()
+                } else if let Some(name) = file_name.filter(|n| !n.trim().is_empty()) {
+                    format!("[Attachment: {name}]")
+                } else {
+                    "[Attachment]".to_string()
+                },
+            );
+        }
+    }
+
+    (pointers, fallback_label)
+}
+
 async fn import_chat_item(
     store: &SqliteStore,
     own_service_id: ServiceId,
@@ -574,15 +605,14 @@ async fn import_chat_item(
         .unwrap_or("")
         .trim()
         .to_string();
-    let has_attachments = std_msg
-        .get("attachments")
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty());
+    let (attachments, attachment_fallback) = parse_backup_attachments(std_msg);
 
     let final_body = if !body_text.is_empty() {
-        body_text
-    } else if has_attachments {
-        "[Attachment]".to_string()
+        Some(body_text)
+    } else if !attachments.is_empty() {
+        None
+    } else if let Some(label) = attachment_fallback {
+        Some(label)
     } else {
         return false;
     };
@@ -611,7 +641,8 @@ async fn import_chat_item(
     };
 
     let data_message = DataMessage {
-        body: Some(final_body),
+        body: final_body,
+        attachments,
         timestamp: Some(date_sent),
         group_v2,
         ..Default::default()

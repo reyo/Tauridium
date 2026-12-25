@@ -24,19 +24,20 @@ const META_FILENAME: &str = "meta.json";
 const MAX_PROFILES_PER_SYNC: usize = 40;
 const SIGNAL_UA: &str = concat!("Tauridium/", env!("CARGO_PKG_VERSION"));
 
+/// Minimal local metadata that `presage-store-sqlite` does not store directly
+/// (pins, archive/hidden flags, unread counts, and receipt watermarks).
+/// Blocked threads and profiles live in `presage`'s own SQLite tables.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SignalMeta {
     pub pinned_order: HashMap<String, u32>,
     pub archived: HashSet<String>,
     pub hidden: HashSet<String>,
-    pub blocked: HashSet<String>,
     pub marked_unread: HashSet<String>,
     pub unread_counts: HashMap<String, usize>,
     pub read_watermarks: HashMap<String, u64>,
     pub outgoing_delivered: HashMap<String, u64>,
     pub outgoing_read: HashMap<String, u64>,
-    pub profile_names: HashMap<String, String>,
 }
 
 impl SignalMeta {
@@ -58,12 +59,11 @@ impl SignalMeta {
             .map_err(|error| format!("Unable to write Signal metadata: {error}"))
     }
 
-    pub(crate) fn total_unread(&self) -> usize {
+    pub(crate) fn total_unread(&self, blocked: &HashSet<String>) -> usize {
         let mut total = 0usize;
         let mut seen = HashSet::new();
         for (thread_id, count) in &self.unread_counts {
-            if *count > 0 && !self.archived.contains(thread_id) && !self.blocked.contains(thread_id)
-            {
+            if *count > 0 && !self.archived.contains(thread_id) && !blocked.contains(thread_id) {
                 total = total.saturating_add(*count);
                 seen.insert(thread_id.as_str());
             }
@@ -71,7 +71,7 @@ impl SignalMeta {
         for thread_id in &self.marked_unread {
             if !seen.contains(thread_id.as_str())
                 && !self.archived.contains(thread_id)
-                && !self.blocked.contains(thread_id)
+                && !blocked.contains(thread_id)
             {
                 total = total.saturating_add(1);
             }
@@ -104,7 +104,7 @@ impl SignalMeta {
     }
 }
 
-pub(crate) fn extract_registration_password(
+fn extract_registration_password(
     manager: &SignalManager<SqliteStore, Registered>,
 ) -> Option<String> {
     let val = serde_json::to_value(manager.registration_data()).ok()?;
@@ -113,6 +113,8 @@ pub(crate) fn extract_registration_password(
         .map(str::to_owned)
 }
 
+/// Builds a `libsignal_service::PushService` configured with Signal's pinned Root CAs
+/// and this device's registration credentials.
 pub(crate) fn build_push_service(
     manager: &SignalManager<SqliteStore, Registered>,
 ) -> Result<PushService, String> {
@@ -138,6 +140,32 @@ pub(crate) fn build_push_service(
         Some(credentials),
         SIGNAL_UA,
     ))
+}
+
+pub(crate) async fn load_blocked_thread_ids(store: &SqliteStore) -> HashSet<String> {
+    store
+        .blocked()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|thread| encode_thread_id(&thread))
+        .collect()
+}
+
+pub(crate) async fn stored_profile_name(
+    store: &SqliteStore,
+    uuid: Uuid,
+    profile_key_bytes: &[u8],
+) -> Option<String> {
+    let key_bytes: [u8; 32] = profile_key_bytes.try_into().ok()?;
+    let profile = store
+        .profile(uuid, ProfileKey::create(key_bytes))
+        .await
+        .ok()
+        .flatten()?;
+    let name = profile.name?.to_string();
+    let trimmed = name.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn parse_pinned_thread(
@@ -168,8 +196,8 @@ fn contact_record_aci(record: &presage::libsignal_service::proto::ContactRecord)
         .or_else(|| Uuid::parse_str(&record.aci).ok())
 }
 
-/// Reads Signal's Storage Service directly to capture pinned conversations, archived/hidden/blocked
-/// flags, and marked-unread states that `presage`'s built-in sync does not persist yet.
+/// Reads Signal's Storage Service for pinned conversations, archived/hidden flags,
+/// and marked-unread states that `presage`'s SQLite schema does not persist yet.
 pub(crate) async fn sync_storage_metadata(
     manager: &SignalManager<SqliteStore, Registered>,
     meta: &mut SignalMeta,
@@ -205,7 +233,7 @@ pub(crate) async fn sync_storage_metadata(
     let mut saw_account = false;
     let mut next_archived = HashSet::new();
     let mut next_hidden = HashSet::new();
-    let mut next_blocked = HashSet::new();
+    let mut next_marked_unread = HashSet::new();
 
     for chunk in ids.chunks(100) {
         let Ok(records) = storage
@@ -223,6 +251,11 @@ pub(crate) async fn sync_storage_metadata(
                             next_pinned.insert(thread_id, idx as u32);
                         }
                     }
+                    if account.note_to_self_marked_unread {
+                        let own =
+                            Thread::Contact(manager.registration_data().service_ids.aci().into());
+                        next_marked_unread.insert(encode_thread_id(&own));
+                    }
                 }
                 Some(storage_record::Record::Contact(contact)) => {
                     let Some(aci) = contact_record_aci(&contact) else {
@@ -235,11 +268,8 @@ pub(crate) async fn sync_storage_metadata(
                     if contact.hidden {
                         next_hidden.insert(thread_id.clone());
                     }
-                    if contact.blocked {
-                        next_blocked.insert(thread_id.clone());
-                    }
                     if contact.marked_unread {
-                        meta.marked_unread.insert(thread_id);
+                        next_marked_unread.insert(thread_id);
                     }
                 }
                 Some(storage_record::Record::GroupV2(group)) => {
@@ -250,11 +280,8 @@ pub(crate) async fn sync_storage_metadata(
                     if group.archived {
                         next_archived.insert(thread_id.clone());
                     }
-                    if group.blocked {
-                        next_blocked.insert(thread_id.clone());
-                    }
                     if group.marked_unread {
-                        meta.marked_unread.insert(thread_id);
+                        next_marked_unread.insert(thread_id);
                     }
                 }
                 _ => {}
@@ -267,36 +294,45 @@ pub(crate) async fn sync_storage_metadata(
     }
     meta.archived = next_archived;
     meta.hidden = next_hidden;
-    meta.blocked = next_blocked;
+    meta.marked_unread.extend(next_marked_unread);
     Ok(())
 }
 
-/// Fetches decrypted Signal profile names for contacts whose storage record had an empty display name.
+/// Fetches decrypted Signal profiles into `presage`'s SQLite store for contacts
+/// whose storage record has an empty display name and no cached profile yet.
 pub(crate) async fn refresh_missing_profile_names(
     manager: &mut SignalManager<SqliteStore, Registered>,
-    meta: &mut SignalMeta,
+    hidden: &HashSet<String>,
+    blocked: &HashSet<String>,
 ) -> usize {
     let mut store = manager.store().clone();
     let Ok(contacts_iter) = store.contacts().await else {
         return 0;
     };
 
-    let candidates: Vec<(Uuid, ProfileKey)> = contacts_iter
-        .flatten()
-        .filter(|c| c.name.trim().is_empty())
-        .filter_map(|c| {
-            let thread_id = encode_thread_id(&Thread::Contact(Aci::from(c.uuid).into()));
-            if meta.blocked.contains(&thread_id)
-                || meta.hidden.contains(&thread_id)
-                || meta.profile_names.contains_key(&c.uuid.to_string())
-            {
-                return None;
-            }
-            let key_bytes: [u8; 32] = c.profile_key.as_slice().try_into().ok()?;
-            Some((c.uuid, ProfileKey::create(key_bytes)))
-        })
-        .take(MAX_PROFILES_PER_SYNC)
-        .collect();
+    let mut candidates = Vec::new();
+    for contact in contacts_iter.flatten() {
+        if !contact.name.trim().is_empty() {
+            continue;
+        }
+        let thread_id = encode_thread_id(&Thread::Contact(Aci::from(contact.uuid).into()));
+        if blocked.contains(&thread_id) || hidden.contains(&thread_id) {
+            continue;
+        }
+        let Ok(key_bytes) = <[u8; 32]>::try_from(contact.profile_key.as_slice()) else {
+            continue;
+        };
+        if stored_profile_name(&store, contact.uuid, &key_bytes)
+            .await
+            .is_some()
+        {
+            continue;
+        }
+        candidates.push((contact.uuid, ProfileKey::create(key_bytes)));
+        if candidates.len() >= MAX_PROFILES_PER_SYNC {
+            break;
+        }
+    }
 
     let mut updated = 0usize;
     for (uuid, profile_key) in candidates {
@@ -310,8 +346,6 @@ pub(crate) async fn refresh_missing_profile_names(
         if trimmed.is_empty() {
             continue;
         }
-        meta.profile_names
-            .insert(uuid.to_string(), trimmed.to_owned());
         if let Ok(Some(mut contact)) = store.contact_by_id(&Aci::from(uuid).into()).await {
             if contact.name.trim().is_empty() {
                 contact.name = trimmed.to_owned();
@@ -321,4 +355,37 @@ pub(crate) async fn refresh_missing_profile_names(
         updated += 1;
     }
     updated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn total_unread_excludes_blocked_and_archived_without_double_counting() {
+        let mut meta = SignalMeta::default();
+        meta.unread_counts.insert("contact:a".into(), 3);
+        meta.marked_unread.insert("contact:a".into());
+        meta.marked_unread.insert("contact:b".into());
+        meta.unread_counts.insert("contact:archived".into(), 5);
+        meta.archived.insert("contact:archived".into());
+        meta.unread_counts.insert("contact:blocked".into(), 7);
+        meta.marked_unread.insert("contact:blocked2".into());
+
+        let blocked = HashSet::from(["contact:blocked".into(), "contact:blocked2".into()]);
+        assert_eq!(meta.total_unread(&blocked), 4);
+    }
+
+    #[test]
+    fn meta_deserializes_legacy_v121_payloads_with_extra_fields() {
+        let raw = r#"{
+            "pinned_order": { "contact:a": 0 },
+            "blocked": ["contact:x"],
+            "profile_names": { "uuid-1": "Alice" },
+            "unread_counts": { "contact:a": 2 }
+        }"#;
+        let parsed: SignalMeta = serde_json::from_str(raw).expect("legacy meta should parse");
+        assert_eq!(parsed.pinned_order.get("contact:a"), Some(&0));
+        assert_eq!(parsed.unread_counts.get("contact:a"), Some(&2));
+    }
 }

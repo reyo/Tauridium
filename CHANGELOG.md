@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.2.2] - 2026-12-25
+
+### Fixed
+
+- Native Signal Messenger reliability, efficiency, and architecture cleanup:
+  - Route Link-and-Sync history transfer and CDN downloads through `libsignal_service::PushService` with Signal's pinned Root CAs and streaming file writes, plus import transit attachments when still available.
+  - Respect the account's `read_receipts` privacy setting before sending peer read receipts, resolve group message delivery/read receipts to the correct group thread, clear unread/archived state on outgoing sends, and react to `FetchLatest(StorageManifest)` and `DeleteForMe` sync events in real time.
+  - Keep `<SignalView>` mounted while switching between Tauridium services so open chats, drafts, and loaded media persist across tab switches without auto-reading hidden chats.
+  - Eliminate duplicate Storage Service syncs, remove `blocked`/`profile_names` duplication from `meta.json` in favor of `presage`'s SQLite store, cache latest thread previews and downloaded attachments locally, offload `meta.json` writes off the worker loop, and cap concurrent avatar loads to 3.
+
 ## [1.2.1] - 2026-12-25
 
 ### Added

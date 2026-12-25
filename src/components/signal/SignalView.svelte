@@ -28,6 +28,7 @@
     } from "./signalApi";
 
     interface Props {
+        active?: boolean;
         confirmUnlink: () => Promise<boolean>;
     }
 
@@ -39,9 +40,10 @@
         previewUrl?: string;
     }
 
-    let { confirmUnlink }: Props = $props();
+    let { active = true, confirmUnlink }: Props = $props();
 
     const PAGE_SIZE = 50;
+    const MAX_AVATAR_CONCURRENCY = 3;
     const AVATAR_PALETTE = [
         "#3a76f0",
         "#635bff",
@@ -83,6 +85,8 @@
 
     let avatars = $state<Record<string, string | null>>({});
     const avatarInFlight = new Set<string>();
+    const avatarQueue: string[] = [];
+    let avatarWorkers = 0;
 
     let attachmentPreviews = $state<Record<string, string>>({});
     const attachmentLoading = new Set<string>();
@@ -192,22 +196,34 @@
         return `${threadId}:${timestamp}:${index}`;
     }
 
-    function ensureAvatars(list: SignalThreadSummary[]) {
-        for (const thread of list.slice(0, 50)) {
+    function pumpAvatarQueue() {
+        while (avatarWorkers < MAX_AVATAR_CONCURRENCY && avatarQueue.length > 0) {
+            const threadId = avatarQueue.shift();
+            if (!threadId || threadId in avatars) continue;
+            avatarWorkers += 1;
+            void signalGetAvatar(threadId)
+                .then((uri) => {
+                    avatars = { ...avatars, [threadId]: uri };
+                })
+                .catch(() => {
+                    avatars = { ...avatars, [threadId]: null };
+                })
+                .finally(() => {
+                    avatarInFlight.delete(threadId);
+                    avatarWorkers -= 1;
+                    pumpAvatarQueue();
+                });
+        }
+    }
+
+    function ensureAvatars(list: SignalThreadSummary[], limit = 25) {
+        for (const thread of list.slice(0, limit)) {
             if (!thread.has_avatar) continue;
             if (thread.thread_id in avatars || avatarInFlight.has(thread.thread_id)) continue;
             avatarInFlight.add(thread.thread_id);
-            void signalGetAvatar(thread.thread_id)
-                .then((uri) => {
-                    avatars = { ...avatars, [thread.thread_id]: uri };
-                })
-                .catch(() => {
-                    avatars = { ...avatars, [thread.thread_id]: null };
-                })
-                .finally(() => {
-                    avatarInFlight.delete(thread.thread_id);
-                });
+            avatarQueue.push(thread.thread_id);
         }
+        pumpAvatarQueue();
     }
 
     function ensureImageAttachments(list: SignalMessage[]) {
@@ -242,7 +258,14 @@
         try {
             const loaded = await signalListThreads();
             threads = sortThreads(loaded);
-            ensureAvatars(threads);
+            ensureAvatars(
+                threads.filter(
+                    (t) =>
+                        !t.is_archived &&
+                        (t.is_pinned || t.last_timestamp !== null || t.unread_count > 0 || t.marked_unread),
+                ),
+                25,
+            );
             if (selectedThreadId && !threads.some((t) => t.thread_id === selectedThreadId)) {
                 selectedThreadId = null;
                 messages = [];
@@ -374,10 +397,9 @@
         actionError = null;
         try {
             const data = await signalGetAttachment(msg.thread_id, msg.timestamp, att.index);
-            const binary = atob(data.data_base64);
-            const bytes = new Uint8Array(binary.length);
-            for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-            const blob = new Blob([bytes], { type: data.content_type });
+            const blob = await (
+                await fetch(`data:${data.content_type};base64,${data.data_base64}`)
+            ).blob();
             const url = URL.createObjectURL(blob);
             const link = document.createElement("a");
             link.href = url;
@@ -470,6 +492,8 @@
         actionError = null;
         try {
             await signalUnlink();
+            avatarQueue.length = 0;
+            avatarInFlight.clear();
             threads = [];
             messages = [];
             avatars = {};
@@ -486,6 +510,24 @@
             unlinkingBusy = false;
         }
     }
+
+    $effect(() => {
+        if (showContactsDrawer || isSearching) {
+            ensureAvatars(contactOnlyThreads, 25);
+        }
+    });
+
+    $effect(() => {
+        if (!active || !selectedThread) return;
+        if (selectedThread.unread_count > 0) {
+            const threadId = selectedThread.thread_id;
+            void signalMarkRead(threadId);
+            threads = threads.map((t) =>
+                t.thread_id === threadId ? { ...t, unread_count: 0, marked_unread: false } : t,
+            );
+            void scrollToBottom();
+        }
+    });
 
     onMount(async () => {
         try {
@@ -504,6 +546,8 @@
                         linkingQrSvg = null;
                         void refreshThreads();
                     } else if (payload.status === "unlinked") {
+                        avatarQueue.length = 0;
+                        avatarInFlight.clear();
                         threads = [];
                         messages = [];
                         selectedThreadId = null;
@@ -548,11 +592,12 @@
                 await onSignalMessageReceived((payload) => {
                     const { thread_id, message } = payload;
                     const isOpen = selectedThreadId === thread_id;
+                    const isVisibleOpen = active && isOpen;
                     if (isOpen && !messages.some((m) => m.id === message.id)) {
                         messages = [...messages, message];
                         ensureImageAttachments([message]);
-                        void scrollToBottom();
-                        if (!message.is_outgoing) {
+                        if (active) void scrollToBottom();
+                        if (!message.is_outgoing && isVisibleOpen) {
                             void signalMarkRead(thread_id);
                         }
                     }
@@ -569,15 +614,15 @@
                         threads.map((t) => {
                             if (t.thread_id !== thread_id) return t;
                             const nextUnread =
-                                !message.is_outgoing && !isOpen
+                                !message.is_outgoing && !isVisibleOpen
                                     ? t.unread_count + 1
-                                    : isOpen || message.is_outgoing
+                                    : isVisibleOpen || message.is_outgoing
                                       ? 0
                                       : t.unread_count;
                             return {
                                 ...t,
                                 is_archived: false,
-                                marked_unread: isOpen || message.is_outgoing ? false : t.marked_unread,
+                                marked_unread: isVisibleOpen || message.is_outgoing ? false : t.marked_unread,
                                 last_message: preview,
                                 last_timestamp: message.timestamp,
                                 unread_count: nextUnread,
@@ -600,15 +645,32 @@
     });
 
     onDestroy(() => {
+        avatarQueue.length = 0;
         for (const unlisten of unlisteners) {
             unlisten();
         }
     });
 </script>
 
+{#snippet avatarBadge(thread: SignalThreadSummary, small = false)}
+    {@const avatarSrc = avatars[thread.thread_id]}
+    <div
+        class="avatar"
+        class:small
+        style:background={avatarSrc ? "transparent" : avatarBgFor(thread.thread_id)}
+    >
+        {#if avatarSrc}
+            <img src={avatarSrc} alt="" />
+        {:else if thread.is_note_to_self}
+            ★
+        {:else}
+            {initialsFor(thread.title)}
+        {/if}
+    </div>
+{/snippet}
+
 {#snippet threadRow(thread: SignalThreadSummary)}
     {@const isUnread = thread.unread_count > 0 || thread.marked_unread}
-    {@const avatarSrc = avatars[thread.thread_id]}
     <button
         class="thread-row"
         class:selected={thread.thread_id === selectedThreadId}
@@ -618,18 +680,7 @@
         aria-selected={thread.thread_id === selectedThreadId}
         onclick={() => selectThread(thread.thread_id)}
     >
-        <div
-            class="avatar"
-            style:background={avatarSrc ? "transparent" : avatarBgFor(thread.thread_id)}
-        >
-            {#if avatarSrc}
-                <img src={avatarSrc} alt="" />
-            {:else if thread.is_note_to_self}
-                ★
-            {:else}
-                {initialsFor(thread.title)}
-            {/if}
-        </div>
+        {@render avatarBadge(thread)}
         <div class="thread-body">
             <div class="thread-head">
                 <span class="thread-title">
@@ -801,19 +852,7 @@
                 <header class="chat-header">
                     <div class="header-copy">
                         {#if selectedThread}
-                            {@const headerAvatar = avatars[selectedThread.thread_id]}
-                            <div
-                                class="avatar small"
-                                style:background={headerAvatar ? "transparent" : avatarBgFor(selectedThread.thread_id)}
-                            >
-                                {#if headerAvatar}
-                                    <img src={headerAvatar} alt="" />
-                                {:else if selectedThread.is_note_to_self}
-                                    ★
-                                {:else}
-                                    {initialsFor(selectedThread.title)}
-                                {/if}
-                            </div>
+                            {@render avatarBadge(selectedThread, true)}
                         {/if}
                         <h3>{selectedThread ? selectedThread.title : "Signal"}</h3>
                         {#if status === "error"}
