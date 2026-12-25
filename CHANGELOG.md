@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.2.1] - 2026-12-25
+
+### Added
+
+- Native Signal Messenger improvements:
+  - Link-and-Sync pre-link chat history import when linking a device with history transfer enabled.
+  - Contact and group avatars with initials fallback, profile name lookup, and "Note to Self" support.
+  - Signal Desktop-style thread sorting with Pinned chats, active Chats, searchable Contacts, and collapsible Archived sections synced from Signal Storage Service.
+  - Attachment sending (file picker and clipboard image paste) and receiving (inline image previews, lightbox, and file downloads).
+  - Read and unread state persistence, manual Mark as read/unread toggle, cross-device read receipt sync, and outgoing delivery/read indicators (`✓`, `✓✓`).
+
 ## [1.2.0] - 2026-12-25
 
 ### Added

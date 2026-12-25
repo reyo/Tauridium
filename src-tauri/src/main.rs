@@ -2990,7 +2990,12 @@ fn main() {
             signal::signal_list_threads,
             signal::signal_get_messages,
             signal::signal_send_message,
+            signal::signal_send_attachment,
+            signal::signal_get_avatar,
+            signal::signal_get_attachment,
             signal::signal_mark_read,
+            signal::signal_set_unread,
+            signal::signal_sync_contacts,
             signal::signal_unlink
             ];
             handler(invoke)

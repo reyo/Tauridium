@@ -1,6 +1,6 @@
 [package]
 name = "tauridium"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 rust-version = "1.97.1"
 description = "Tauridium — lightweight Tauri client for Ferdium"
@@ -54,6 +54,8 @@ uuid = { version = "1", features = ["serde"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 presage = { git = "https://github.com/whisperfish/presage", rev = "ce0802f902dfab4ab44111edef0e6a1b25cd0331" }
 presage-store-sqlite = { git = "https://github.com/whisperfish/presage", rev = "ce0802f902dfab4ab44111edef0e6a1b25cd0331" }
+libsignal-message-backup = { git = "https://github.com/signalapp/libsignal", tag = "v0.108.2", features = ["json"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 dirs = "7"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 sha2 = "0.11"

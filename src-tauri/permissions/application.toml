@@ -78,7 +78,12 @@ commands.allow = [
   "signal_list_threads",
   "signal_get_messages",
   "signal_send_message",
+  "signal_send_attachment",
+  "signal_get_avatar",
+  "signal_get_attachment",
   "signal_mark_read",
+  "signal_set_unread",
+  "signal_sync_contacts",
   "signal_unlink"
 ]
 

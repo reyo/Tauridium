@@ -1,13 +1,22 @@
 //! Native Signal Messenger client backed by `presage` and `presage-store-sqlite`.
 
+mod history;
+mod meta;
 pub(crate) mod types;
 
 use crate::services::badges::notify_service_message;
 use crate::AppState;
+use base64::Engine;
 use futures::{future, pin_mut, StreamExt};
+use meta::{refresh_missing_profile_names, sync_storage_metadata, SignalMeta};
 use presage::libsignal_service::configuration::SignalServers;
-use presage::libsignal_service::content::{Content, DataMessage};
-use presage::libsignal_service::protocol::ServiceId;
+use presage::libsignal_service::content::{
+    Content, ContentBody, DataMessage, ReceiptMessage, SyncMessage,
+};
+use presage::libsignal_service::prelude::ProfileKey;
+use presage::libsignal_service::proto::{receipt_message, sync_message};
+use presage::libsignal_service::protocol::{Aci, ServiceId};
+use presage::libsignal_service::sender::AttachmentSpec;
 use presage::manager::Registered;
 use presage::model::messages::Received;
 use presage::store::{
@@ -24,16 +33,21 @@ use tauri::{AppHandle, Emitter, EventTarget, Manager, State};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use types::{
-    encode_thread_id, extract_text_message, make_message_id, parse_thread_id, render_qr_svg,
-    EVENT_LINKING_URI, EVENT_MESSAGE_RECEIVED, EVENT_STATUS_CHANGED,
+    attachment_preview_label, delivery_status_for, detect_image_mime, encode_thread_id,
+    extract_data_message, extract_display_message, guess_mime_type, make_message_id,
+    map_attachments, parse_thread_id, render_qr_svg, EVENT_LINKING_URI, EVENT_MESSAGE_RECEIVED,
+    EVENT_RECEIPT_UPDATED, EVENT_STATUS_CHANGED, EVENT_THREADS_UPDATED,
 };
 pub(crate) use types::{
-    SignalConnectionStatus, SignalLinkingUriEvent, SignalMessage, SignalMessageReceivedEvent,
-    SignalStatusChangedEvent, SignalStatusResponse, SignalThreadSummary, SIGNAL_RECIPE_ID,
+    SignalAttachmentData, SignalConnectionStatus, SignalLinkingUriEvent, SignalMessage,
+    SignalMessageReceivedEvent, SignalReceiptUpdatedEvent, SignalStatusChangedEvent,
+    SignalStatusResponse, SignalThreadSummary, SIGNAL_RECIPE_ID,
 };
 
 const DEFAULT_DEVICE_NAME: &str = "Tauridium";
 const MAX_MESSAGES_LIMIT: usize = 200;
+const MAX_ATTACHMENT_BYTES: usize = 100 * 1024 * 1024;
+const LINK_CAPABILITIES_QUERY: &str = "backup5,backup4,backup3,backup2,backup";
 
 #[derive(Default)]
 struct SignalInner {
@@ -42,8 +56,19 @@ struct SignalInner {
     device_name: Option<String>,
     error: Option<String>,
     shutdown_tx: Option<watch::Sender<bool>>,
-    unread_counts: HashMap<String, usize>,
+    meta: SignalMeta,
     generation: u64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SendAttachmentArgs {
+    thread_id: String,
+    body: Option<String>,
+    file_path: Option<String>,
+    file_name: Option<String>,
+    content_type: Option<String>,
+    data_base64: Option<String>,
 }
 
 enum WorkerCommand {
@@ -65,6 +90,28 @@ enum WorkerCommand {
         thread_id: String,
         body: String,
         reply: oneshot::Sender<Result<SignalMessage, String>>,
+    },
+    SendAttachment {
+        args: SendAttachmentArgs,
+        reply: oneshot::Sender<Result<SignalMessage, String>>,
+    },
+    GetAvatar {
+        thread_id: String,
+        reply: oneshot::Sender<Result<Option<String>, String>>,
+    },
+    GetAttachment {
+        thread_id: String,
+        timestamp: u64,
+        attachment_index: usize,
+        reply: oneshot::Sender<Result<SignalAttachmentData, String>>,
+    },
+    SetUnread {
+        thread_id: String,
+        unread: bool,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    SyncContacts {
+        reply: oneshot::Sender<Result<(), String>>,
     },
     Unlink {
         reply: oneshot::Sender<Result<(), String>>,
@@ -199,6 +246,50 @@ fn run_worker_thread(
                         let _ = reply.send(handle_send_message(inner, &thread_id, body).await);
                     });
                 }
+                WorkerCommand::SendAttachment { args, reply } => {
+                    let inner = Arc::clone(&inner);
+                    tokio::task::spawn_local(async move {
+                        let _ = reply.send(handle_send_attachment(inner, args).await);
+                    });
+                }
+                WorkerCommand::GetAvatar { thread_id, reply } => {
+                    let inner = Arc::clone(&inner);
+                    tokio::task::spawn_local(async move {
+                        let _ = reply.send(handle_get_avatar(inner, &thread_id).await);
+                    });
+                }
+                WorkerCommand::GetAttachment {
+                    thread_id,
+                    timestamp,
+                    attachment_index,
+                    reply,
+                } => {
+                    let inner = Arc::clone(&inner);
+                    tokio::task::spawn_local(async move {
+                        let _ = reply.send(
+                            handle_get_attachment(inner, &thread_id, timestamp, attachment_index)
+                                .await,
+                        );
+                    });
+                }
+                WorkerCommand::SetUnread {
+                    thread_id,
+                    unread,
+                    reply,
+                } => {
+                    let app = app.clone();
+                    let inner = Arc::clone(&inner);
+                    tokio::task::spawn_local(async move {
+                        let _ = reply.send(handle_set_unread(app, inner, &thread_id, unread).await);
+                    });
+                }
+                WorkerCommand::SyncContacts { reply } => {
+                    let app = app.clone();
+                    let inner = Arc::clone(&inner);
+                    tokio::task::spawn_local(async move {
+                        let _ = reply.send(handle_sync_contacts(app, inner).await);
+                    });
+                }
                 WorkerCommand::Unlink { reply } => {
                     let app = app.clone();
                     let inner = Arc::clone(&inner);
@@ -225,8 +316,11 @@ fn signal_dir(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|error| format!("Unable to resolve application data directory: {error}"))
 }
 
-fn signal_db_path(app: &AppHandle) -> Result<PathBuf, String> {
-    Ok(signal_dir(app)?.join("signal.db"))
+fn persist_meta(app: &AppHandle, inner: &Arc<Mutex<SignalInner>>) {
+    let snapshot = inner.lock().unwrap().meta.clone();
+    if let Ok(dir) = signal_dir(app) {
+        let _ = snapshot.save(&dir);
+    }
 }
 
 async fn open_signal_store(app: &AppHandle) -> Result<SqliteStore, String> {
@@ -281,7 +375,7 @@ fn signal_service_ids(app: &AppHandle) -> Vec<String> {
 }
 
 fn sync_tauridium_unread(app: &AppHandle, inner: &Arc<Mutex<SignalInner>>) {
-    let total: usize = inner.lock().unwrap().unread_counts.values().sum();
+    let total = inner.lock().unwrap().meta.total_unread();
     let count = i64::try_from(total).unwrap_or(i64::MAX);
     let state = app.state::<AppState>();
     for service_id in signal_service_ids(app) {
@@ -311,13 +405,44 @@ fn start_receive_loop(
     });
 }
 
+async fn run_metadata_and_profile_sync(
+    app: &AppHandle,
+    inner: &Arc<Mutex<SignalInner>>,
+    manager: &mut SignalManager<SqliteStore, Registered>,
+) {
+    let _ = manager.sync_from_storage_service().await;
+    let mut meta_copy = inner.lock().unwrap().meta.clone();
+    let _ = sync_storage_metadata(manager, &mut meta_copy).await;
+    let _ = refresh_missing_profile_names(manager, &mut meta_copy).await;
+    {
+        let mut guard = inner.lock().unwrap();
+        guard.meta.pinned_order = meta_copy.pinned_order;
+        guard.meta.archived = meta_copy.archived;
+        guard.meta.hidden = meta_copy.hidden;
+        guard.meta.blocked = meta_copy.blocked;
+        for id in meta_copy.marked_unread {
+            guard.meta.marked_unread.insert(id);
+        }
+        for (k, v) in meta_copy.profile_names {
+            guard.meta.profile_names.insert(k, v);
+        }
+    }
+    persist_meta(app, inner);
+    sync_tauridium_unread(app, inner);
+    emit_to_main(app, EVENT_THREADS_UPDATED, &serde_json::json!({}));
+}
+
 async fn handle_startup(app: AppHandle, inner: Arc<Mutex<SignalInner>>) {
-    let Ok(db_path) = signal_db_path(&app) else {
+    let Ok(dir) = signal_dir(&app) else {
         return;
     };
+    let db_path = dir.join("signal.db");
     if !db_path.exists() {
         return;
     }
+
+    let loaded_meta = SignalMeta::load(&dir);
+    inner.lock().unwrap().meta = loaded_meta;
 
     let store = match open_signal_store(&app).await {
         Ok(store) => store,
@@ -352,6 +477,7 @@ async fn handle_startup(app: AppHandle, inner: Arc<Mutex<SignalInner>>) {
                 guard.error = None;
                 (guard.generation, rx)
             };
+            sync_tauridium_unread(&app, &inner);
             emit_to_main(
                 &app,
                 EVENT_STATUS_CHANGED,
@@ -371,6 +497,15 @@ async fn handle_startup(app: AppHandle, inner: Arc<Mutex<SignalInner>>) {
             );
         }
     }
+}
+
+fn append_link_capabilities(mut url: tauri::Url) -> String {
+    let has_capabilities = url.query_pairs().any(|(key, _)| key == "capabilities");
+    if !has_capabilities {
+        url.query_pairs_mut()
+            .append_pair("capabilities", LINK_CAPABILITIES_QUERY);
+    }
+    url.to_string()
 }
 
 async fn handle_start_linking(
@@ -399,12 +534,13 @@ async fn handle_start_linking(
         guard.status = SignalConnectionStatus::Linking;
         guard.device_name = Some(device_name.clone());
         guard.error = None;
-        guard.unread_counts.clear();
+        guard.meta = SignalMeta::default();
         (guard.generation, rx, guard.manager.take())
     };
     if let Some(prev) = previous_manager {
         let _ = prev.store().close().await;
     }
+    persist_meta(&app, &inner);
     sync_tauridium_unread(&app, &inner);
     emit_to_main(
         &app,
@@ -443,7 +579,7 @@ async fn handle_start_linking(
 
     let uri_fut = async move {
         if let Ok(url) = provisioning_rx.await {
-            let uri = url.to_string();
+            let uri = append_link_capabilities(url);
             let qr_svg = render_qr_svg(&uri).unwrap_or_default();
             emit_to_main(
                 &app_for_uri,
@@ -468,11 +604,11 @@ async fn handle_start_linking(
     }
 
     match outcome {
-        (Ok(manager), remaining_reply) => {
+        (Ok(mut manager), remaining_reply) => {
             if let Some(tx) = remaining_reply {
                 let _ = tx.send(Ok(()));
             }
-            let _ = manager.sync_from_storage_service().await;
+            let ephemeral_key = manager.registration_data().ephemeral_backup_key();
             let receive_rx = {
                 let mut guard = inner.lock().unwrap();
                 if guard.generation != generation {
@@ -494,6 +630,83 @@ async fn handle_start_linking(
                     error: None,
                 },
             );
+
+            // Sync Storage Service metadata (pinned, archived, hidden) and profile names.
+            run_metadata_and_profile_sync(&app, &inner, &mut manager).await;
+
+            // If the phone offered Link-and-Sync history transfer, download and import it
+            // in the background while keeping the receive loop active.
+            if let Some(key) = ephemeral_key {
+                let app_hist = app.clone();
+                let inner_hist = Arc::clone(&inner);
+                let mut manager_hist = manager.clone();
+                let mut hist_shutdown_rx = receive_rx.clone();
+                tokio::task::spawn_local(async move {
+                    if let Ok(dir) = signal_dir(&app_hist) {
+                        let mut meta_copy = inner_hist.lock().unwrap().meta.clone();
+                        match history::import_link_and_sync_history(
+                            &app_hist,
+                            &dir,
+                            &manager_hist,
+                            key,
+                            &mut meta_copy,
+                            &mut hist_shutdown_rx,
+                        )
+                        .await
+                        {
+                            Ok(Some(_)) => {
+                                if current_generation(&inner_hist) == generation {
+                                    {
+                                        let mut guard = inner_hist.lock().unwrap();
+                                        for (tid, order) in meta_copy.pinned_order {
+                                            guard.meta.pinned_order.entry(tid).or_insert(order);
+                                        }
+                                        guard.meta.archived.extend(meta_copy.archived);
+                                        guard.meta.hidden.extend(meta_copy.hidden);
+                                        guard.meta.blocked.extend(meta_copy.blocked);
+                                        guard.meta.marked_unread.extend(meta_copy.marked_unread);
+                                        for (tid, cnt) in meta_copy.unread_counts {
+                                            *guard.meta.unread_counts.entry(tid).or_insert(0) +=
+                                                cnt;
+                                        }
+                                        for (tid, ts) in meta_copy.outgoing_delivered {
+                                            guard.meta.record_delivered(&tid, ts);
+                                        }
+                                        for (tid, ts) in meta_copy.outgoing_read {
+                                            guard.meta.record_read(&tid, ts);
+                                        }
+                                        for (k, v) in meta_copy.profile_names {
+                                            guard.meta.profile_names.entry(k).or_insert(v);
+                                        }
+                                    }
+                                    let mut profile_meta = inner_hist.lock().unwrap().meta.clone();
+                                    let refreshed = refresh_missing_profile_names(
+                                        &mut manager_hist,
+                                        &mut profile_meta,
+                                    )
+                                    .await;
+                                    if refreshed > 0 {
+                                        let mut guard = inner_hist.lock().unwrap();
+                                        guard.meta.profile_names.extend(profile_meta.profile_names);
+                                    }
+                                    persist_meta(&app_hist, &inner_hist);
+                                    sync_tauridium_unread(&app_hist, &inner_hist);
+                                    emit_to_main(
+                                        &app_hist,
+                                        EVENT_THREADS_UPDATED,
+                                        &serde_json::json!({}),
+                                    );
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                eprintln!("Signal history transfer skipped: {error}");
+                            }
+                        }
+                    }
+                });
+            }
+
             start_receive_loop(app, inner, manager, generation, receive_rx);
         }
         (Err(error), remaining_reply) => {
@@ -564,7 +777,13 @@ async fn receive_loop(
                 Some(Received::QueueEmpty) => {
                     if !synced_storage {
                         synced_storage = true;
-                        let _ = manager.sync_from_storage_service().await;
+                        let mut sync_mgr = manager.clone();
+                        let app_sync = app.clone();
+                        let inner_sync = Arc::clone(&inner);
+                        tokio::task::spawn_local(async move {
+                            run_metadata_and_profile_sync(&app_sync, &inner_sync, &mut sync_mgr)
+                                .await;
+                        });
                     }
                 }
                 Some(Received::Content(content)) => {
@@ -598,37 +817,194 @@ async fn process_received_content(
     manager: &SignalManager<SqliteStore, Registered>,
     content: &Content,
 ) {
+    // 1. Handle delivery / read receipts from peers for our outgoing messages.
+    if let ContentBody::ReceiptMessage(receipt) = &content.body {
+        let max_ts = receipt.timestamp.iter().copied().max().unwrap_or(0);
+        if max_ts > 0 {
+            let thread_id = encode_thread_id(&Thread::Contact(content.metadata.sender));
+            let rtype = receipt.r#type();
+            let (changed, delivered_until, read_until) = {
+                let mut guard = inner.lock().unwrap();
+                let changed = match rtype {
+                    receipt_message::Type::Delivery => {
+                        guard.meta.record_delivered(&thread_id, max_ts)
+                    }
+                    receipt_message::Type::Read | receipt_message::Type::Viewed => {
+                        guard.meta.record_read(&thread_id, max_ts)
+                    }
+                };
+                (
+                    changed,
+                    guard
+                        .meta
+                        .outgoing_delivered
+                        .get(&thread_id)
+                        .copied()
+                        .unwrap_or(0),
+                    guard
+                        .meta
+                        .outgoing_read
+                        .get(&thread_id)
+                        .copied()
+                        .unwrap_or(0),
+                )
+            };
+            if changed {
+                persist_meta(app, inner);
+                emit_to_main(
+                    app,
+                    EVENT_RECEIPT_UPDATED,
+                    &SignalReceiptUpdatedEvent {
+                        thread_id,
+                        delivered_until,
+                        read_until,
+                    },
+                );
+            }
+        }
+        return;
+    }
+
+    // 2. Handle read sync messages from our other devices (e.g., phone marked a chat read).
+    if let ContentBody::SynchronizeMessage(sync_msg) = &content.body {
+        if !sync_msg.read.is_empty() {
+            let mut updated_any = false;
+            for read_entry in &sync_msg.read {
+                let Some(ts) = read_entry.timestamp else {
+                    continue;
+                };
+                let sender = read_entry
+                    .sender_aci_binary
+                    .as_deref()
+                    .and_then(ServiceId::parse_from_service_id_binary)
+                    .or_else(|| {
+                        read_entry
+                            .sender_aci
+                            .as_deref()
+                            .and_then(ServiceId::parse_from_service_id_string)
+                    });
+                let Some(sender_id) = sender else {
+                    continue;
+                };
+                let thread_opt = manager
+                    .store()
+                    .thread_for_sender_and_timestamp(&sender_id, ts)
+                    .await
+                    .ok()
+                    .flatten()
+                    .or(Some(Thread::Contact(sender_id)));
+                if let Some(thread) = thread_opt {
+                    let tid = encode_thread_id(&thread);
+                    let mut guard = inner.lock().unwrap();
+                    let wm = guard.meta.read_watermarks.entry(tid.clone()).or_insert(0);
+                    if ts >= *wm {
+                        *wm = ts;
+                        guard.meta.unread_counts.remove(&tid);
+                        guard.meta.marked_unread.remove(&tid);
+                        updated_any = true;
+                    }
+                }
+            }
+            if updated_any {
+                persist_meta(app, inner);
+                sync_tauridium_unread(app, inner);
+                emit_to_main(app, EVENT_THREADS_UPDATED, &serde_json::json!({}));
+            }
+            return;
+        }
+    }
+
+    // 3. Handle incoming or synced-outgoing text/attachment messages.
     let own_id = Some(ServiceId::from(
         manager.registration_data().service_ids.aci(),
     ));
-    let Some(extracted) = extract_text_message(content, own_id) else {
+    let Some(extracted) = extract_display_message(content, own_id) else {
         return;
     };
 
     let thread_id = encode_thread_id(&extracted.thread);
-    let sender_name = resolve_sender_name(manager, &content.metadata.sender).await;
+    let sender_name = resolve_sender_name(manager, inner, &content.metadata.sender).await;
+    let (delivered_until, read_until) = {
+        let guard = inner.lock().unwrap();
+        (
+            guard
+                .meta
+                .outgoing_delivered
+                .get(&thread_id)
+                .copied()
+                .unwrap_or(0),
+            guard
+                .meta
+                .outgoing_read
+                .get(&thread_id)
+                .copied()
+                .unwrap_or(0),
+        )
+    };
+    let delivery_status = delivery_status_for(
+        extracted.is_outgoing,
+        extracted.timestamp,
+        delivered_until,
+        read_until,
+    );
+
+    let preview_for_notif = if !extracted.body.is_empty() {
+        extracted.body.clone()
+    } else {
+        attachment_preview_label(&extracted.attachments)
+            .unwrap_or_else(|| "New message".to_string())
+    };
+
     let message = SignalMessage {
         id: make_message_id(extracted.timestamp, &extracted.sender_id),
         thread_id: thread_id.clone(),
         sender_id: extracted.sender_id,
         sender_name: sender_name.clone(),
-        body: extracted.body.clone(),
+        body: extracted.body,
         timestamp: extracted.timestamp,
         is_outgoing: extracted.is_outgoing,
+        delivery_status,
+        attachments: extracted.attachments,
     };
 
     if !message.is_outgoing {
-        {
+        let should_count = {
             let mut guard = inner.lock().unwrap();
-            *guard.unread_counts.entry(thread_id.clone()).or_insert(0) += 1;
-        }
-        sync_tauridium_unread(app, inner);
-        let thread_title = resolve_thread_title(manager, &extracted.thread).await;
-        let notif_title = match &extracted.thread {
-            Thread::Group(_) => format!("{sender_name} ({thread_title})"),
-            Thread::Contact(_) => thread_title,
+            let already_read = guard
+                .meta
+                .read_watermarks
+                .get(&thread_id)
+                .is_some_and(|wm| message.timestamp <= *wm);
+            if !already_read && !guard.meta.blocked.contains(&thread_id) {
+                guard.meta.archived.remove(&thread_id);
+                *guard
+                    .meta
+                    .unread_counts
+                    .entry(thread_id.clone())
+                    .or_insert(0) += 1;
+                true
+            } else {
+                false
+            }
         };
-        notify_signal_incoming(app, &notif_title, &message.body);
+        if should_count {
+            persist_meta(app, inner);
+            sync_tauridium_unread(app, inner);
+            let thread_title = resolve_thread_title(manager, inner, &extracted.thread).await;
+            let notif_title = match &extracted.thread {
+                Thread::Group(_) => format!("{sender_name} ({thread_title})"),
+                Thread::Contact(_) => thread_title,
+            };
+            notify_signal_incoming(app, &notif_title, &preview_for_notif);
+        }
+    } else {
+        let mut guard = inner.lock().unwrap();
+        guard.meta.archived.remove(&thread_id);
+        guard.meta.unread_counts.remove(&thread_id);
+        guard.meta.marked_unread.remove(&thread_id);
+        drop(guard);
+        persist_meta(app, inner);
+        sync_tauridium_unread(app, inner);
     }
 
     emit_to_main(
@@ -640,25 +1016,53 @@ async fn process_received_content(
 
 async fn resolve_sender_name(
     manager: &SignalManager<SqliteStore, Registered>,
+    inner: &Arc<Mutex<SignalInner>>,
     sender: &ServiceId,
 ) -> String {
+    let own_aci = ServiceId::from(manager.registration_data().service_ids.aci());
+    if *sender == own_aci {
+        return "You".to_string();
+    }
     if let Ok(Some(contact)) = manager.store().contact_by_id(sender).await {
         if !contact.name.trim().is_empty() {
             return contact.name;
         }
+        if let Some(cached) = inner
+            .lock()
+            .unwrap()
+            .meta
+            .profile_names
+            .get(&contact.uuid.to_string())
+            .cloned()
+        {
+            return cached;
+        }
         if let Some(phone) = contact.phone_number {
             return phone.to_string();
         }
+    }
+    if let Some(cached) = inner
+        .lock()
+        .unwrap()
+        .meta
+        .profile_names
+        .get(&sender.raw_uuid().to_string())
+        .cloned()
+    {
+        return cached;
     }
     sender.service_id_string()
 }
 
 async fn resolve_thread_title(
     manager: &SignalManager<SqliteStore, Registered>,
+    inner: &Arc<Mutex<SignalInner>>,
     thread: &Thread,
 ) -> String {
+    let own_aci = ServiceId::from(manager.registration_data().service_ids.aci());
     match thread {
-        Thread::Contact(id) => resolve_sender_name(manager, id).await,
+        Thread::Contact(id) if *id == own_aci => "Note to Self".to_string(),
+        Thread::Contact(id) => resolve_sender_name(manager, inner, id).await,
         Thread::Group(key) => manager
             .store()
             .group(*key)
@@ -682,16 +1086,21 @@ fn require_manager(
         .ok_or_else(|| "Signal device is not linked".to_string())
 }
 
-async fn latest_text_in_thread(
+async fn latest_preview_in_thread(
     store: &SqliteStore,
     thread: &Thread,
     own_id: Option<ServiceId>,
 ) -> Option<(String, u64)> {
-    let params = MessagesQueryParams::from(..).limit(20);
+    let params = MessagesQueryParams::from(..).limit(25);
     let iter = store.messages(thread, params).await.ok()?;
     for content in iter.flatten() {
-        if let Some(msg) = extract_text_message(&content, own_id) {
-            return Some((msg.body, msg.timestamp));
+        if let Some(msg) = extract_display_message(&content, own_id) {
+            let preview = if !msg.body.is_empty() {
+                msg.body
+            } else {
+                attachment_preview_label(&msg.attachments)?
+            };
+            return Some((preview, msg.timestamp));
         }
     }
     None
@@ -702,66 +1111,154 @@ async fn handle_list_threads(
 ) -> Result<Vec<SignalThreadSummary>, String> {
     let manager = require_manager(&inner)?;
     let store = manager.store();
-    let own_id = Some(ServiceId::from(
-        manager.registration_data().service_ids.aci(),
-    ));
-    let unread_snapshot = inner.lock().unwrap().unread_counts.clone();
+    let own_aci = ServiceId::from(manager.registration_data().service_ids.aci());
+    let own_id = Some(own_aci);
+    let meta_snapshot = inner.lock().unwrap().meta.clone();
 
     let mut threads = Vec::new();
+    let mut seen_thread_ids = std::collections::HashSet::new();
 
     if let Ok(contacts) = store.contacts().await {
         for contact in contacts.flatten() {
-            let service_id = ServiceId::from(presage::libsignal_service::protocol::Aci::from(
-                contact.uuid,
-            ));
+            let service_id = ServiceId::from(Aci::from(contact.uuid));
             let thread = Thread::Contact(service_id);
             let thread_id = encode_thread_id(&thread);
-            let title = if !contact.name.trim().is_empty() {
-                contact.name
-            } else if let Some(phone) = contact.phone_number {
+            if !seen_thread_ids.insert(thread_id.clone()) {
+                continue;
+            }
+            if meta_snapshot.blocked.contains(&thread_id) {
+                continue;
+            }
+            let is_note_to_self = service_id == own_aci;
+            let latest = latest_preview_in_thread(store, &thread, own_id).await;
+            let unread_count = meta_snapshot
+                .unread_counts
+                .get(&thread_id)
+                .copied()
+                .unwrap_or(0);
+            let marked_unread = meta_snapshot.marked_unread.contains(&thread_id);
+            let pin_order = meta_snapshot.pinned_order.get(&thread_id).copied();
+            let is_pinned = pin_order.is_some();
+            let is_archived = meta_snapshot.archived.contains(&thread_id);
+
+            // Hide contacts marked hidden unless they are pinned or already have message history.
+            if meta_snapshot.hidden.contains(&thread_id)
+                && latest.is_none()
+                && !is_pinned
+                && unread_count == 0
+                && !marked_unread
+            {
+                continue;
+            }
+
+            let title = if is_note_to_self {
+                "Note to Self".to_string()
+            } else if !contact.name.trim().is_empty() {
+                contact.name.clone()
+            } else if let Some(cached) = meta_snapshot.profile_names.get(&contact.uuid.to_string())
+            {
+                cached.clone()
+            } else if let Some(phone) = &contact.phone_number {
                 phone.to_string()
+            } else if latest.is_none() && !is_pinned {
+                // Skip nameless, phoneless orphan UUID contacts with no messages.
+                continue;
             } else {
                 service_id.service_id_string()
             };
-            let latest = latest_text_in_thread(store, &thread, own_id).await;
-            let unread_count = unread_snapshot.get(&thread_id).copied().unwrap_or(0);
+
+            let has_avatar = contact.profile_key.len() == 32;
             threads.push(SignalThreadSummary {
                 thread_id,
                 title,
                 is_group: false,
+                is_note_to_self,
+                is_pinned,
+                pin_order,
+                is_archived,
                 last_message: latest.as_ref().map(|(body, _)| body.clone()),
                 last_timestamp: latest.map(|(_, ts)| ts),
                 unread_count,
+                marked_unread,
+                has_avatar,
             });
         }
+    }
+
+    // Ensure "Note to Self" is available even if not present in contacts table.
+    let self_thread = Thread::Contact(own_aci);
+    let self_thread_id = encode_thread_id(&self_thread);
+    if seen_thread_ids.insert(self_thread_id.clone()) {
+        let latest = latest_preview_in_thread(store, &self_thread, own_id).await;
+        let pin_order = meta_snapshot.pinned_order.get(&self_thread_id).copied();
+        threads.push(SignalThreadSummary {
+            thread_id: self_thread_id.clone(),
+            title: "Note to Self".to_string(),
+            is_group: false,
+            is_note_to_self: true,
+            is_pinned: pin_order.is_some(),
+            pin_order,
+            is_archived: meta_snapshot.archived.contains(&self_thread_id),
+            last_message: latest.as_ref().map(|(body, _)| body.clone()),
+            last_timestamp: latest.map(|(_, ts)| ts),
+            unread_count: 0,
+            marked_unread: meta_snapshot.marked_unread.contains(&self_thread_id),
+            has_avatar: false,
+        });
     }
 
     if let Ok(groups) = store.groups().await {
         for (master_key, group) in groups.flatten() {
             let thread = Thread::Group(master_key);
             let thread_id = encode_thread_id(&thread);
+            if !seen_thread_ids.insert(thread_id.clone()) {
+                continue;
+            }
+            if meta_snapshot.blocked.contains(&thread_id) {
+                continue;
+            }
             let title = if group.title.trim().is_empty() {
                 "Group".to_string()
             } else {
-                group.title
+                group.title.clone()
             };
-            let latest = latest_text_in_thread(store, &thread, own_id).await;
-            let unread_count = unread_snapshot.get(&thread_id).copied().unwrap_or(0);
+            let latest = latest_preview_in_thread(store, &thread, own_id).await;
+            let unread_count = meta_snapshot
+                .unread_counts
+                .get(&thread_id)
+                .copied()
+                .unwrap_or(0);
+            let marked_unread = meta_snapshot.marked_unread.contains(&thread_id);
+            let pin_order = meta_snapshot.pinned_order.get(&thread_id).copied();
+            let has_avatar = !group.avatar.is_empty();
             threads.push(SignalThreadSummary {
-                thread_id,
+                thread_id: thread_id.clone(),
                 title,
                 is_group: true,
+                is_note_to_self: false,
+                is_pinned: pin_order.is_some(),
+                pin_order,
+                is_archived: meta_snapshot.archived.contains(&thread_id),
                 last_message: latest.as_ref().map(|(body, _)| body.clone()),
                 last_timestamp: latest.map(|(_, ts)| ts),
                 unread_count,
+                marked_unread,
+                has_avatar,
             });
         }
     }
 
+    // Signal Desktop ordering:
+    // 1. Pinned chats first (ascending pin_order)
+    // 2. Non-archived chats with messages/unread sorted by last_timestamp DESC
+    // 3. Remaining contacts alphabetically
     threads.sort_by(|left, right| {
         right
-            .last_timestamp
-            .cmp(&left.last_timestamp)
+            .is_pinned
+            .cmp(&left.is_pinned)
+            .then_with(|| left.pin_order.cmp(&right.pin_order))
+            .then_with(|| left.is_archived.cmp(&right.is_archived))
+            .then_with(|| right.last_timestamp.cmp(&left.last_timestamp))
             .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
     });
 
@@ -783,14 +1280,33 @@ async fn handle_get_messages(
     let limit = limit.clamp(1, MAX_MESSAGES_LIMIT);
     let fetch_limit = (limit.saturating_mul(3)).min(600) as u64;
 
+    let (delivered_until, read_until, profile_names) = {
+        let guard = inner.lock().unwrap();
+        (
+            guard
+                .meta
+                .outgoing_delivered
+                .get(thread_id)
+                .copied()
+                .unwrap_or(0),
+            guard
+                .meta
+                .outgoing_read
+                .get(thread_id)
+                .copied()
+                .unwrap_or(0),
+            guard.meta.profile_names.clone(),
+        )
+    };
+
     let mut contact_names = HashMap::new();
     if let Ok(contacts) = store.contacts().await {
         for contact in contacts.flatten() {
-            let sid = ServiceId::from(presage::libsignal_service::protocol::Aci::from(
-                contact.uuid,
-            ));
+            let sid = ServiceId::from(Aci::from(contact.uuid));
             let label = if !contact.name.trim().is_empty() {
                 contact.name
+            } else if let Some(cached) = profile_names.get(&contact.uuid.to_string()) {
+                cached.clone()
             } else if let Some(phone) = contact.phone_number {
                 phone.to_string()
             } else {
@@ -822,7 +1338,7 @@ async fn handle_get_messages(
 
     let mut messages = Vec::with_capacity(limit);
     for content in raw_iter.flatten() {
-        let Some(extracted) = extract_text_message(&content, own_id) else {
+        let Some(extracted) = extract_display_message(&content, own_id) else {
             continue;
         };
         let sender_name = if extracted.is_outgoing {
@@ -833,6 +1349,12 @@ async fn handle_get_messages(
                 .cloned()
                 .unwrap_or_else(|| extracted.sender_id.clone())
         };
+        let delivery_status = delivery_status_for(
+            extracted.is_outgoing,
+            extracted.timestamp,
+            delivered_until,
+            read_until,
+        );
         messages.push(SignalMessage {
             id: make_message_id(extracted.timestamp, &extracted.sender_id),
             thread_id: thread_id.to_owned(),
@@ -841,6 +1363,8 @@ async fn handle_get_messages(
             body: extracted.body,
             timestamp: extracted.timestamp,
             is_outgoing: extracted.is_outgoing,
+            delivery_status,
+            attachments: extracted.attachments,
         });
         if messages.len() >= limit {
             break;
@@ -894,7 +1418,314 @@ async fn handle_send_message(
         body,
         timestamp,
         is_outgoing: true,
+        delivery_status: "sent".to_string(),
+        attachments: Vec::new(),
     })
+}
+
+async fn handle_send_attachment(
+    inner: Arc<Mutex<SignalInner>>,
+    args: SendAttachmentArgs,
+) -> Result<SignalMessage, String> {
+    let mut manager = require_manager(&inner)?;
+    let thread = parse_thread_id(&args.thread_id)?;
+
+    let (bytes, file_name, content_type) = if let Some(path_str) = args.file_path {
+        let path = PathBuf::from(&path_str);
+        let bytes = std::fs::read(&path)
+            .map_err(|error| format!("Unable to read selected attachment file: {error}"))?;
+        let name = args
+            .file_name
+            .or_else(|| path.file_name().and_then(|n| n.to_str()).map(str::to_owned));
+        let mime = args
+            .content_type
+            .filter(|c| !c.trim().is_empty())
+            .unwrap_or_else(|| {
+                name.as_deref()
+                    .map(guess_mime_type)
+                    .unwrap_or_else(|| "application/octet-stream".to_string())
+            });
+        (bytes, name, mime)
+    } else if let Some(b64) = args.data_base64 {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|error| format!("Unable to decode attachment bytes: {error}"))?;
+        let name = args
+            .file_name
+            .or_else(|| Some("attachment.png".to_string()));
+        let mime = args
+            .content_type
+            .filter(|c| !c.trim().is_empty())
+            .unwrap_or_else(|| {
+                name.as_deref()
+                    .map(guess_mime_type)
+                    .unwrap_or_else(|| detect_image_mime(&bytes).to_string())
+            });
+        (bytes, name, mime)
+    } else {
+        return Err("No attachment file or data provided".to_string());
+    };
+
+    if bytes.is_empty() {
+        return Err("Attachment file is empty".to_string());
+    }
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err("Attachment exceeds the 100 MB limit".to_string());
+    }
+
+    let spec = AttachmentSpec {
+        content_type: content_type.clone(),
+        length: bytes.len(),
+        file_name: file_name.clone(),
+        preview: None,
+        voice_note: None,
+        borderless: None,
+        width: None,
+        height: None,
+        caption: None,
+        blur_hash: None,
+    };
+
+    let pointer = manager
+        .upload_attachment(spec, bytes)
+        .await
+        .map_err(|error| format!("Unable to upload Signal attachment: {error}"))?
+        .map_err(|error| format!("Unable to finalize Signal attachment upload: {error}"))?;
+    let attachments_dto = map_attachments(std::slice::from_ref(&pointer));
+
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| format!("System clock error: {error}"))?
+        .as_millis() as u64;
+
+    let body_trimmed = args
+        .body
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty());
+
+    let data_message = DataMessage {
+        body: body_trimmed.clone(),
+        attachments: vec![pointer],
+        timestamp: Some(timestamp),
+        ..Default::default()
+    };
+
+    let sent = match &thread {
+        Thread::Contact(service_id) => manager
+            .send_message(*service_id, data_message, timestamp)
+            .await
+            .map_err(|error| format!("Unable to send Signal attachment message: {error}"))?,
+        Thread::Group(master_key) => manager
+            .send_message_to_group(master_key, data_message, timestamp)
+            .await
+            .map_err(|error| format!("Unable to send Signal group attachment: {error}"))?,
+    };
+
+    let sender_id = sent.metadata.sender.service_id_string();
+    Ok(SignalMessage {
+        id: make_message_id(timestamp, &sender_id),
+        thread_id: args.thread_id,
+        sender_id,
+        sender_name: "You".to_string(),
+        body: body_trimmed.unwrap_or_default(),
+        timestamp,
+        is_outgoing: true,
+        delivery_status: "sent".to_string(),
+        attachments: attachments_dto,
+    })
+}
+
+async fn handle_get_avatar(
+    inner: Arc<Mutex<SignalInner>>,
+    thread_id: &str,
+) -> Result<Option<String>, String> {
+    let mut manager = require_manager(&inner)?;
+    let thread = parse_thread_id(thread_id)?;
+
+    let bytes = match thread {
+        Thread::Contact(service_id) => {
+            let contact = manager
+                .store()
+                .contact_by_id(&service_id)
+                .await
+                .ok()
+                .flatten();
+            let Some(contact) = contact else {
+                return Ok(None);
+            };
+            let Ok(key_bytes) = <[u8; 32]>::try_from(contact.profile_key.as_slice()) else {
+                return Ok(None);
+            };
+            let profile_key = ProfileKey::create(key_bytes);
+            manager
+                .retrieve_profile_avatar_by_uuid(contact.uuid, profile_key)
+                .await
+                .ok()
+                .flatten()
+        }
+        Thread::Group(master_key) => {
+            let revision = manager
+                .store()
+                .group(master_key)
+                .await
+                .ok()
+                .flatten()
+                .map(|group| group.revision)
+                .unwrap_or(0);
+            let ctx = presage::libsignal_service::content::GroupContextV2 {
+                master_key: Some(master_key.to_vec()),
+                revision: Some(revision),
+                group_change: None,
+            };
+            manager.retrieve_group_avatar(ctx).await.ok().flatten()
+        }
+    };
+
+    Ok(bytes.filter(|b| !b.is_empty()).map(|b| {
+        let mime = detect_image_mime(&b);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&b);
+        format!("data:{mime};base64,{b64}")
+    }))
+}
+
+async fn handle_get_attachment(
+    inner: Arc<Mutex<SignalInner>>,
+    thread_id: &str,
+    timestamp: u64,
+    attachment_index: usize,
+) -> Result<SignalAttachmentData, String> {
+    let manager = require_manager(&inner)?;
+    let thread = parse_thread_id(thread_id)?;
+    let content = manager
+        .store()
+        .message(&thread, timestamp)
+        .await
+        .map_err(|error| format!("Unable to load Signal message for attachment: {error}"))?
+        .ok_or_else(|| "Signal message not found".to_string())?;
+    let (dm, _) = extract_data_message(&content)
+        .ok_or_else(|| "Message does not contain attachments".to_string())?;
+    let pointer = dm
+        .attachments
+        .get(attachment_index)
+        .ok_or_else(|| "Attachment index out of range".to_string())?;
+    let bytes = manager
+        .get_attachment(pointer)
+        .await
+        .map_err(|error| format!("Unable to download Signal attachment: {error}"))?;
+    let content_type = pointer
+        .content_type
+        .clone()
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(SignalAttachmentData {
+        content_type,
+        file_name: pointer.file_name.clone(),
+        data_base64,
+    })
+}
+
+async fn handle_set_unread(
+    app: AppHandle,
+    inner: Arc<Mutex<SignalInner>>,
+    thread_id: &str,
+    unread: bool,
+) -> Result<(), String> {
+    if unread {
+        {
+            let mut guard = inner.lock().unwrap();
+            guard.meta.marked_unread.insert(thread_id.to_owned());
+        }
+        persist_meta(&app, &inner);
+        sync_tauridium_unread(&app, &inner);
+        emit_to_main(&app, EVENT_THREADS_UPDATED, &serde_json::json!({}));
+        return Ok(());
+    }
+
+    let previous_watermark = {
+        let mut guard = inner.lock().unwrap();
+        guard.meta.unread_counts.remove(thread_id);
+        guard.meta.marked_unread.remove(thread_id);
+        guard
+            .meta
+            .read_watermarks
+            .get(thread_id)
+            .copied()
+            .unwrap_or(0)
+    };
+
+    // Best-effort: send SyncMessage::Read to our own devices + ReceiptMessage(Read) to senders.
+    if let (Ok(mut manager), Ok(thread)) = (require_manager(&inner), parse_thread_id(thread_id)) {
+        let own_aci = ServiceId::from(manager.registration_data().service_ids.aci());
+        let params = MessagesQueryParams::from(..).limit(25);
+        if let Ok(iter) = manager.store().messages(&thread, params).await {
+            let mut read_sync_entries = Vec::new();
+            let mut by_sender: HashMap<ServiceId, Vec<u64>> = HashMap::new();
+            let mut newest_ts = previous_watermark;
+
+            for content in iter.flatten() {
+                let Some(extracted) = extract_display_message(&content, Some(own_aci)) else {
+                    continue;
+                };
+                if extracted.is_outgoing || extracted.timestamp <= previous_watermark {
+                    continue;
+                }
+                newest_ts = newest_ts.max(extracted.timestamp);
+                let sender = content.metadata.sender;
+                read_sync_entries.push(sync_message::Read {
+                    sender_aci: Some(sender.service_id_string()),
+                    sender_aci_binary: Some(sender.service_id_binary()),
+                    timestamp: Some(extracted.timestamp),
+                });
+                by_sender
+                    .entry(sender)
+                    .or_default()
+                    .push(extracted.timestamp);
+            }
+
+            if newest_ts > previous_watermark {
+                inner
+                    .lock()
+                    .unwrap()
+                    .meta
+                    .read_watermarks
+                    .insert(thread_id.to_owned(), newest_ts);
+            }
+
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+
+            if !read_sync_entries.is_empty() && now > 0 {
+                let sync_read = ContentBody::SynchronizeMessage(SyncMessage {
+                    read: read_sync_entries,
+                    ..Default::default()
+                });
+                let _ = manager.send_message(own_aci, sync_read, now).await;
+
+                for (sender, timestamps) in by_sender {
+                    let receipt = ContentBody::ReceiptMessage(ReceiptMessage {
+                        r#type: Some(receipt_message::Type::Read.into()),
+                        timestamp: timestamps,
+                    });
+                    let _ = manager.send_message(sender, receipt, now).await;
+                }
+            }
+        }
+    }
+
+    persist_meta(&app, &inner);
+    sync_tauridium_unread(&app, &inner);
+    Ok(())
+}
+
+async fn handle_sync_contacts(
+    app: AppHandle,
+    inner: Arc<Mutex<SignalInner>>,
+) -> Result<(), String> {
+    let mut manager = require_manager(&inner)?;
+    run_metadata_and_profile_sync(&app, &inner, &mut manager).await;
+    Ok(())
 }
 
 async fn handle_unlink(app: AppHandle, inner: Arc<Mutex<SignalInner>>) -> Result<(), String> {
@@ -906,7 +1737,7 @@ async fn handle_unlink(app: AppHandle, inner: Arc<Mutex<SignalInner>>) -> Result
         }
         guard.device_name = None;
         guard.error = None;
-        guard.unread_counts.clear();
+        guard.meta = SignalMeta::default();
         guard.status = SignalConnectionStatus::Unlinked;
         guard.manager.take()
     };
@@ -917,7 +1748,13 @@ async fn handle_unlink(app: AppHandle, inner: Arc<Mutex<SignalInner>>) -> Result
     }
 
     if let Ok(dir) = signal_dir(&app) {
-        for suffix in ["signal.db", "signal.db-wal", "signal.db-shm"] {
+        for suffix in [
+            "signal.db",
+            "signal.db-wal",
+            "signal.db-shm",
+            "meta.json",
+            "transfer.tmp",
+        ] {
             let file = dir.join(suffix);
             if file.exists() {
                 let _ = std::fs::remove_file(&file);
@@ -1021,14 +1858,120 @@ pub(crate) async fn signal_send_message(
 }
 
 #[tauri::command]
-pub(crate) fn signal_mark_read(
+pub(crate) async fn signal_send_attachment(
+    app: AppHandle,
+    state: State<'_, SignalState>,
+    payload: SendAttachmentArgs,
+) -> Result<SignalMessage, String> {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    state
+        .ensure_worker(app)
+        .send(WorkerCommand::SendAttachment {
+            args: payload,
+            reply: reply_tx,
+        })
+        .map_err(|_| "Signal worker is unavailable".to_string())?;
+    reply_rx
+        .await
+        .map_err(|_| "Signal worker closed unexpectedly".to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn signal_get_avatar(
+    app: AppHandle,
+    state: State<'_, SignalState>,
+    thread_id: String,
+) -> Result<Option<String>, String> {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    state
+        .ensure_worker(app)
+        .send(WorkerCommand::GetAvatar {
+            thread_id,
+            reply: reply_tx,
+        })
+        .map_err(|_| "Signal worker is unavailable".to_string())?;
+    reply_rx
+        .await
+        .map_err(|_| "Signal worker closed unexpectedly".to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn signal_get_attachment(
+    app: AppHandle,
+    state: State<'_, SignalState>,
+    thread_id: String,
+    timestamp: u64,
+    attachment_index: usize,
+) -> Result<SignalAttachmentData, String> {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    state
+        .ensure_worker(app)
+        .send(WorkerCommand::GetAttachment {
+            thread_id,
+            timestamp,
+            attachment_index,
+            reply: reply_tx,
+        })
+        .map_err(|_| "Signal worker is unavailable".to_string())?;
+    reply_rx
+        .await
+        .map_err(|_| "Signal worker closed unexpectedly".to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn signal_mark_read(
     app: AppHandle,
     state: State<'_, SignalState>,
     thread_id: String,
 ) -> Result<(), String> {
-    state.inner.lock().unwrap().unread_counts.remove(&thread_id);
-    sync_tauridium_unread(&app, &state.inner);
-    Ok(())
+    let (reply_tx, reply_rx) = oneshot::channel();
+    state
+        .ensure_worker(app)
+        .send(WorkerCommand::SetUnread {
+            thread_id,
+            unread: false,
+            reply: reply_tx,
+        })
+        .map_err(|_| "Signal worker is unavailable".to_string())?;
+    reply_rx
+        .await
+        .map_err(|_| "Signal worker closed unexpectedly".to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn signal_set_unread(
+    app: AppHandle,
+    state: State<'_, SignalState>,
+    thread_id: String,
+    unread: bool,
+) -> Result<(), String> {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    state
+        .ensure_worker(app)
+        .send(WorkerCommand::SetUnread {
+            thread_id,
+            unread,
+            reply: reply_tx,
+        })
+        .map_err(|_| "Signal worker is unavailable".to_string())?;
+    reply_rx
+        .await
+        .map_err(|_| "Signal worker closed unexpectedly".to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn signal_sync_contacts(
+    app: AppHandle,
+    state: State<'_, SignalState>,
+) -> Result<(), String> {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    state
+        .ensure_worker(app)
+        .send(WorkerCommand::SyncContacts { reply: reply_tx })
+        .map_err(|_| "Signal worker is unavailable".to_string())?;
+    reply_rx
+        .await
+        .map_err(|_| "Signal worker closed unexpectedly".to_string())?
 }
 
 #[tauri::command]

@@ -1,6 +1,6 @@
 {
   "name": "tauridium",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Tauridium - lightweight Tauri client for Ferdium",
   "author": "Daniel Braniewski",
   "homepage": "https://github.com/Akkitto/Tauridium",

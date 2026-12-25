@@ -5,13 +5,21 @@ import {
     SIGNAL_RECIPE_ID,
     onSignalLinkingUri,
     onSignalMessageReceived,
+    onSignalReceiptUpdated,
     onSignalStatusChanged,
+    onSignalSyncProgress,
+    onSignalThreadsUpdated,
+    signalGetAttachment,
+    signalGetAvatar,
     signalGetMessages,
     signalGetStatus,
     signalListThreads,
     signalMarkRead,
+    signalSendAttachment,
     signalSendMessage,
+    signalSetUnread,
     signalStartLinking,
+    signalSyncContacts,
     signalUnlink,
 } from "./signalApi";
 
@@ -53,8 +61,44 @@ describe("signalApi", () => {
             body: "Hello Signal",
         });
 
+        await signalSendAttachment({
+            threadId: "contact:abc",
+            body: "Photo",
+            filePath: "/tmp/a.png",
+            fileName: "a.png",
+        });
+        expect(invoke).toHaveBeenCalledWith("signal_send_attachment", {
+            payload: {
+                threadId: "contact:abc",
+                body: "Photo",
+                filePath: "/tmp/a.png",
+                fileName: "a.png",
+                contentType: null,
+                dataBase64: null,
+            },
+        });
+
+        await signalGetAvatar("contact:abc");
+        expect(invoke).toHaveBeenCalledWith("signal_get_avatar", { threadId: "contact:abc" });
+
+        await signalGetAttachment("contact:abc", 1700000000000, 0);
+        expect(invoke).toHaveBeenCalledWith("signal_get_attachment", {
+            threadId: "contact:abc",
+            timestamp: 1700000000000,
+            attachmentIndex: 0,
+        });
+
         await signalMarkRead("contact:abc");
         expect(invoke).toHaveBeenCalledWith("signal_mark_read", { threadId: "contact:abc" });
+
+        await signalSetUnread("contact:abc", true);
+        expect(invoke).toHaveBeenCalledWith("signal_set_unread", {
+            threadId: "contact:abc",
+            unread: true,
+        });
+
+        await signalSyncContacts();
+        expect(invoke).toHaveBeenCalledWith("signal_sync_contacts");
 
         await signalUnlink();
         expect(invoke).toHaveBeenCalledWith("signal_unlink");
@@ -70,13 +114,26 @@ describe("signalApi", () => {
         const onUri = vi.fn();
         const onStatus = vi.fn();
         const onMsg = vi.fn();
+        const onThreads = vi.fn();
+        const onReceipt = vi.fn();
+        const onProgress = vi.fn();
 
         await onSignalLinkingUri(onUri);
         await onSignalStatusChanged(onStatus);
         await onSignalMessageReceived(onMsg);
+        await onSignalThreadsUpdated(onThreads);
+        await onSignalReceiptUpdated(onReceipt);
+        await onSignalSyncProgress(onProgress);
 
-        listeners.get("signal_linking_uri")?.({ payload: { uri: "tsdevice:/?uuid=1", qr_svg: "<svg/>" } });
+        listeners.get("signal_linking_uri")?.({ payload: { uri: "sgnl://linkdevice?uuid=1", qr_svg: "<svg/>" } });
         listeners.get("signal_status_changed")?.({ payload: { status: "connected", error: null } });
+        listeners.get("signal_threads_updated")?.({ payload: {} });
+        listeners.get("signal_receipt_updated")?.({
+            payload: { thread_id: "contact:abc", delivered_until: 10, read_until: 10 },
+        });
+        listeners.get("signal_sync_progress")?.({
+            payload: { stage: "importing_history", detail: "Importing…" },
+        });
         listeners.get("signal_message_received")?.({
             payload: {
                 thread_id: "contact:abc",
@@ -88,12 +145,24 @@ describe("signalApi", () => {
                     body: "Hi",
                     timestamp: 1,
                     is_outgoing: false,
+                    delivery_status: "received",
+                    attachments: [],
                 },
             },
         });
 
-        expect(onUri).toHaveBeenCalledWith({ uri: "tsdevice:/?uuid=1", qr_svg: "<svg/>" });
+        expect(onUri).toHaveBeenCalledWith({ uri: "sgnl://linkdevice?uuid=1", qr_svg: "<svg/>" });
         expect(onStatus).toHaveBeenCalledWith({ status: "connected", error: null });
+        expect(onThreads).toHaveBeenCalledTimes(1);
+        expect(onReceipt).toHaveBeenCalledWith({
+            thread_id: "contact:abc",
+            delivered_until: 10,
+            read_until: 10,
+        });
+        expect(onProgress).toHaveBeenCalledWith({
+            stage: "importing_history",
+            detail: "Importing…",
+        });
         expect(onMsg).toHaveBeenCalledTimes(1);
     });
 });
