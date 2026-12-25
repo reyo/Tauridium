@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.2.0] - 2026-12-25
+
+### Added
+
+- Built-in native Signal Messenger service powered by `presage` and `presage-store-sqlite`,
+  including QR device linking, 1:1 and group text messaging, thread search, unread badges,
+  and desktop notifications.
+
 ## [1.1.0] - 2026-12-23
 
 ### Added

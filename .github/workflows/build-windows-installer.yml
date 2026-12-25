@@ -1,0 +1,105 @@
+name: Build Windows Installer
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - build/signal-1.2.0
+
+permissions:
+  contents: write
+
+env:
+  NODE_OPTIONS: --no-deprecation
+
+jobs:
+  build-windows-x64:
+    name: Build Windows x64 Installer (1.2.0)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # 1.97.1
+        with:
+          toolchain: 1.97.1
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+          cache-on-failure: true
+      - name: Install protoc and verify native Signal build tools
+        run: |
+          $protocDir = Join-Path $env:RUNNER_TEMP "protoc"
+          $protocZip = Join-Path $env:RUNNER_TEMP "protoc.zip"
+          Invoke-WebRequest -Uri "https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-win64.zip" -OutFile $protocZip
+          Expand-Archive -Path $protocZip -DestinationPath $protocDir -Force
+          $protocBin = Join-Path $protocDir "bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $protocBin
+          Add-Content -Path $env:GITHUB_ENV -Value ("PROTOC=" + (Join-Path $protocBin "protoc.exe"))
+          if (Test-Path "C:\Strawberry\perl\bin") {
+            Add-Content -Path $env:GITHUB_PATH -Value "C:\Strawberry\perl\bin"
+            $env:PATH = "C:\Strawberry\perl\bin;$env:PATH"
+          }
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            if (Test-Path "C:\Program Files\NASM") {
+              Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\NASM"
+              $env:PATH = "C:\Program Files\NASM;$env:PATH"
+            }
+          }
+          & (Join-Path $protocBin "protoc.exe") --version
+          perl -v | Select-Object -First 3
+          nasm -v
+          cmake --version
+      - name: Install just
+        run: cargo install just --locked --version 1.56.0
+      - name: Initialize build environment
+        run: just init
+      - name: Scan Cargo cache for known malicious crates
+        run: just rust-supply-chain-host
+      - name: Build Windows x64 NSIS and MSI installers
+        run: just bundle-target x86_64-pc-windows-msvc
+      - name: Collect built installers
+        run: |
+          $outDir = "release/windows-installers"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $bundleRoot = "src-tauri/target/x86_64-pc-windows-msvc/release/bundle"
+          Get-ChildItem -Path "$bundleRoot/nsis/*.exe", "$bundleRoot/msi/*.msi" | Copy-Item -Destination $outDir
+          Get-ChildItem -Path $outDir | Format-Table Name, Length
+      - name: Upload Windows installers as artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tauridium-1.2.0-windows-x64-installers
+          if-no-files-found: error
+          path: release/windows-installers/*
+      - name: Publish installers to GitHub Release (signal-1.2.0)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "signal-1.2.0"
+          $files = Get-ChildItem -Path "release/windows-installers/*" | ForEach-Object { $_.FullName }
+          $exists = gh release view $tag --repo ${{ github.repository }} 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $files --repo ${{ github.repository }} --clobber
+          } else {
+            gh release create $tag $files `
+              --repo ${{ github.repository }} `
+              --target ${{ github.sha }} `
+              --prerelease `
+              --title "Tauridium 1.2.0 (Native Signal)" `
+              --notes "Native Windows 11 x64 upgrade installers (NSIS .exe and MSI) for Tauridium 1.2.0 with built-in native Signal Messenger support."
+          }

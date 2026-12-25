@@ -1,6 +1,6 @@
 [package]
 name = "tauridium"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 rust-version = "1.97.1"
 description = "Tauridium — lightweight Tauri client for Ferdium"
@@ -48,7 +48,12 @@ serde_json = "1"
 regex = "=1.13.2"
 getrandom = "=0.4.3"
 keyring-core = "=1.1.0"
-tokio = { version = "=1.54.1", default-features = false, features = ["sync", "time"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["rt", "net", "sync", "time"] }
+futures = "0.3"
+uuid = { version = "1", features = ["serde"] }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+presage = { git = "https://github.com/whisperfish/presage", rev = "ce0802f902dfab4ab44111edef0e6a1b25cd0331" }
+presage-store-sqlite = { git = "https://github.com/whisperfish/presage", rev = "ce0802f902dfab4ab44111edef0e6a1b25cd0331" }
 dirs = "7"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 sha2 = "0.11"
@@ -90,6 +95,7 @@ arboard = { version = "=3.7.0", default-features = false }
 [target.'cfg(windows)'.dependencies]
 webview2-com = "=0.39.1"
 windows-native-keyring-store = "=1.1.0"
+libsqlite3-sys = { version = "=0.36.0", features = ["bundled-sqlcipher-vendored-openssl"] }
 # Already locked by WebView2. Typed Explorer view interfaces repair cold selection.
 windows = { version = "=0.62.2", default-features = false, features = [
   "Win32_System_Com",
@@ -145,3 +151,7 @@ wry = { path = "../vendor/wry" }
 # Real private-bus portal regression service; never part of shipped native builds.
 zbus = { version = "=6.6.0", default-features = false, features = ["service", "default-rt"] }
 tempfile = "=3.27.0"
+
+# Unoptimized ML-KEM can stack-overflow in dev builds when decrypting Signal PQXDH messages.
+[profile.dev.package.libcrux-ml-kem]
+opt-level = 3

@@ -39,6 +39,7 @@ mod service_badges;
 mod service_export;
 mod service_menu;
 mod services;
+mod signal;
 mod single_instance;
 mod startup_diagnostics;
 mod storage_security;
@@ -2622,6 +2623,7 @@ fn main() {
         .manage(download_toast::DownloadToastState::default())
         .manage(recent_downloads::RecentDownloads::default())
         .manage(service_menu::ServiceMenuState::default())
+        .manage(signal::SignalState::new())
         .manage(window_chrome::WindowChromeState::default())
         .setup(move |app| {
             startup_diagnostics::log("primary", "tauri.setup.begin", "Tauri setup callback entered");
@@ -2889,6 +2891,7 @@ fn main() {
             }
 
             start_badge_poller(app.handle().clone());
+            app.state::<signal::SignalState>().init(app.handle().clone());
             startup_diagnostics::log("primary", "tauri.setup.completed", "Tauri setup completed successfully");
             Ok(())
         })
@@ -2981,7 +2984,14 @@ fn main() {
             download_toast::dismiss_download_toast,
             download_toast::resize_download_toast,
             app_settings::set_service_zoom,
-            toggle_devtools_command
+            toggle_devtools_command,
+            signal::signal_get_status,
+            signal::signal_start_linking,
+            signal::signal_list_threads,
+            signal::signal_get_messages,
+            signal::signal_send_message,
+            signal::signal_mark_read,
+            signal::signal_unlink
             ];
             handler(invoke)
         })
@@ -2989,6 +2999,7 @@ fn main() {
         .expect("failed to launch the Tauri application")
         .run(|_app, _event| {
             if matches!(&_event, tauri::RunEvent::Exit) {
+                _app.state::<signal::SignalState>().shutdown();
                 recent_downloads::flush_on_exit(_app);
             }
             // Clicking the dock icon on macOS shows the window again.

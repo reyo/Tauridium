@@ -30,6 +30,8 @@
   import SettingsAbout from "./components/SettingsAbout.svelte";
   import ServicePicker from "./components/ServicePicker.svelte";
   import ServiceSettingsPanel from "./components/ServiceSettingsPanel.svelte";
+  import SignalView from "./components/signal/SignalView.svelte";
+  import { SIGNAL_RECIPE_ID } from "./components/signal/signalApi";
   import { onDestroy, onMount, tick } from "svelte";
   import { SvelteMap } from "svelte/reactivity";
   import SettingsSearch from "./SettingsSearch.svelte";
@@ -1290,11 +1292,15 @@
     hydrateServiceIcons();
   }
 
+  function isNativeSignalService(service: Service | null | undefined): boolean {
+    return service?.recipeId === SIGNAL_RECIPE_ID;
+  }
+
   function preloadCandidate(id: string) {
     const service = servicesById.get(id);
     if (
       !me || !appSettings.preloadServices || appSettings.performanceMode === "performance" ||
-      !service || service.isEnabled === false || id === activeId || ownValue(statusMap, id) ||
+      !service || service.isEnabled === false || isNativeSignalService(service) || id === activeId || ownValue(statusMap, id) ||
       hibernated.has(id) || (osKind !== "win" && appSettings.hibernationTimer > 0 && service.isHibernationEnabled === true)
     ) return undefined;
     return preloadService(service);
@@ -1306,7 +1312,7 @@
 
   function preloadRest(firstId: string | undefined) {
     if (appSettings.performanceMode === "performance" || !appSettings.preloadServices) return;
-    preloadQueue.replace(sorted.filter((service) => service.id !== firstId).map((service) => service.id));
+    preloadQueue.replace(sorted.filter((service) => service.id !== firstId && !isNativeSignalService(service)).map((service) => service.id));
   }
 
   // Start a reconnection loop that calls attempt every RECONNECT_SECS.
@@ -1332,7 +1338,7 @@
     if (osKind === "win") return;
     const secs = appSettings.hibernationTimer;
     const svc = services.find((s) => s.id === sid);
-    if (!secs || secs <= 0 || svc?.isHibernationEnabled !== true) return;
+    if (!secs || secs <= 0 || svc?.isHibernationEnabled !== true || isNativeSignalService(svc)) return;
     hibTimers.set(
       sid,
       setTimeout(() => {
@@ -1365,6 +1371,7 @@
         service.id !== activeId &&
         service.isEnabled !== false &&
         service.isHibernationEnabled === true &&
+        !isNativeSignalService(service) &&
         ownValue(statusMap, service.id)
       ) {
         scheduleHibernation(service.id);
@@ -1388,6 +1395,9 @@
       const next = new Set(hibernated);
       next.delete(s.id);
       hibernated = next;
+    }
+    if (isNativeSignalService(s)) {
+      statusMap = { ...statusMap, [s.id]: "ready" };
     }
     if (prev && prev !== s.id) scheduleHibernation(prev);
     showService(s, activeWorkspace).catch((err) => {
@@ -2984,10 +2994,12 @@
       {row}
     />
 
-    <section class="stage">
+    <section class="stage" class:native-service={view === "service" && isNativeSignalService(activeService)}>
       {#if view === "service"}
         {#if activeService}
-          {#if serviceLoadError}
+          {#if isNativeSignalService(activeService)}
+            <SignalView confirmUnlink={() => confirmAsk("Unlink this Signal device and delete its local Signal database?")} />
+          {:else if serviceLoadError}
             <div class="placeholder">
               <h2>{serviceLabel(activeService)}</h2>
               <p class="load-err">Couldn't load this service.</p>
@@ -3360,6 +3372,7 @@
   .shell { display: grid; grid-template-columns: var(--sidebar-w, 240px) 1fr; height: 100vh; }
 
   .stage { display: grid; place-items: center; overflow: auto; }
+  .stage.native-service { display: flex; overflow: hidden; min-height: 0; min-width: 0; }
   .placeholder { text-align: center; color: var(--muted); display: flex; flex-direction: column; align-items: center; gap: 12px; }
   .placeholder .spinner {
     width: 32px; height: 32px; border-radius: 50%;

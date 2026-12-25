@@ -226,6 +226,10 @@ pub(crate) async fn show_service(
     state: State<'_, AppState>,
     request: ServiceViewRequest,
 ) -> Result<(), String> {
+    if request.recipe_id == crate::signal::SIGNAL_RECIPE_ID {
+        hide_service_webviews(&app, &state);
+        return Ok(());
+    }
     let service_id = &request.service_id;
     let win = app.get_window("main").ok_or("Main window not found")?;
     let creation = state.creations.begin(service_id);
@@ -267,6 +271,9 @@ pub(crate) async fn preload_service(
     request: ServiceViewRequest,
     explicit_reload: Option<bool>,
 ) -> Result<PreloadOutcome, String> {
+    if request.recipe_id == crate::signal::SIGNAL_RECIPE_ID {
+        return Ok(PreloadOutcome::Complete);
+    }
     let win = app.get_window("main").ok_or("Main window not found")?;
     let automatic = explicit_reload != Some(true);
     if automatic {

@@ -462,6 +462,13 @@ impl Badges {
         }
     }
 
+    pub(crate) fn set_service_unread(&self, id: &str, count: i64) {
+        let mut state = self.state.lock().unwrap();
+        if state.set_count(id, count.max(0)) {
+            self.schedule(&mut state);
+        }
+    }
+
     #[cfg(not(windows))]
     pub(super) fn dock_flags_changed(&self, id: &str) {
         let mut state = self.state.lock().unwrap();
@@ -827,6 +834,62 @@ fn apply_poll(
             show_system_notification(app, &source, Some(&content))
         };
     }
+}
+
+pub(crate) fn notify_service_message(
+    app: &AppHandle,
+    id: &str,
+    source_label: &str,
+    title: &str,
+    body: &str,
+) {
+    let state = app.state::<AppState>();
+    let flags = state
+        .flags
+        .lock()
+        .unwrap()
+        .get(id)
+        .copied()
+        .unwrap_or_default();
+    if !flags.notif || flags.muted {
+        return;
+    }
+    let title = notification_security::text(title, 160);
+    let body = notification_security::text(body, 1024);
+    if title.is_empty() && body.is_empty() {
+        return;
+    }
+    if !state
+        .notification_budget
+        .lock()
+        .unwrap()
+        .allow(id, Instant::now())
+    {
+        return;
+    }
+    let private = state
+        .settings
+        .lock()
+        .unwrap()
+        .get("privateNotifications")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let _ = if private {
+        show_system_notification(app, "New message", None)
+    } else {
+        let source = format!(
+            "Tauridium \u{2022} {}",
+            notification_security::text(source_label, 120)
+        );
+        let content = if title.is_empty() {
+            body
+        } else if body.is_empty() {
+            title
+        } else {
+            format!("{title}\n{body}")
+        };
+        show_system_notification(app, &source, Some(&content))
+    };
 }
 
 #[cfg(test)]

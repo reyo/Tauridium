@@ -62,6 +62,7 @@ fn bundled_icon_svg(recipe_id: &str, label: &str) -> String {
         "arli-ai" => include_str!("../bundled-recipes/arli-ai/icon.svg").to_string(),
         "porkbun" => include_str!("../bundled-recipes/porkbun/icon.svg").to_string(),
         "deluxhost" => include_str!("../bundled-recipes/deluxhost/icon.svg").to_string(),
+        "tauridium-signal" => r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#3a76f0"/><path d="M32 14c-9.94 0-18 7.52-18 16.8 0 4.02 1.52 7.72 4.06 10.62l-2.36 7.42 7.78-2.26A18.9 18.9 0 0 0 32 47.6c9.94 0 18-7.52 18-16.8S41.94 14 32 14Z" fill="#fff"/></svg>"##.to_string(),
         _ => generic_icon(label),
     }
 }
@@ -270,6 +271,13 @@ fn bundled_recipes() -> Vec<(&'static str, &'static str, &'static str, bool, &'s
             "https://www.dndbeyond.com/",
             false,
             "D&D Beyond character sheets, campaigns, and rules.",
+        ),
+        (
+            crate::signal::SIGNAL_RECIPE_ID,
+            "Signal",
+            "https://signal.org/",
+            false,
+            "Built-in native Signal Messenger client powered by presage.",
         ),
     ]
 }
