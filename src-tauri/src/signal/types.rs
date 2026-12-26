@@ -1,4 +1,5 @@
 use presage::libsignal_service::content::{Content, ContentBody, DataMessage, SyncMessage};
+use presage::libsignal_service::proto::attachment_pointer::Flags as AttachmentPointerFlags;
 use presage::libsignal_service::proto::sync_message::Content as SyncContent;
 use presage::libsignal_service::proto::AttachmentPointer;
 use presage::libsignal_service::protocol::ServiceId;
@@ -15,6 +16,7 @@ pub(crate) const EVENT_STATUS_CHANGED: &str = "signal_status_changed";
 pub(crate) const EVENT_MESSAGE_RECEIVED: &str = "signal_message_received";
 pub(crate) const EVENT_THREADS_UPDATED: &str = "signal_threads_updated";
 pub(crate) const EVENT_RECEIPT_UPDATED: &str = "signal_receipt_updated";
+pub(crate) const EVENT_REACTION_UPDATED: &str = "signal_reaction_updated";
 pub(crate) const EVENT_SYNC_PROGRESS: &str = "signal_sync_progress";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -59,6 +61,21 @@ pub(crate) struct SignalReceiptUpdatedEvent {
     pub read_until: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct SignalReaction {
+    pub emoji: String,
+    pub count: usize,
+    pub reacted_by_me: bool,
+    pub senders: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct SignalReactionUpdatedEvent {
+    pub thread_id: String,
+    pub target_timestamp: u64,
+    pub reactions: Vec<SignalReaction>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct SignalAttachment {
     pub index: usize,
@@ -66,6 +83,8 @@ pub(crate) struct SignalAttachment {
     pub file_name: Option<String>,
     pub size: Option<u32>,
     pub is_image: bool,
+    pub is_video: bool,
+    pub is_gif: bool,
     pub width: Option<u32>,
     pub height: Option<u32>,
 }
@@ -104,6 +123,7 @@ pub(crate) struct SignalMessage {
     pub is_outgoing: bool,
     pub delivery_status: String,
     pub attachments: Vec<SignalAttachment>,
+    pub reactions: Vec<SignalReaction>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -189,13 +209,20 @@ pub(crate) fn map_attachments(pointers: &[AttachmentPointer]) -> Vec<SignalAttac
                 .content_type
                 .clone()
                 .unwrap_or_else(|| "application/octet-stream".to_string());
-            let is_image = content_type.starts_with("image/");
+            let lower = content_type.to_ascii_lowercase();
+            let is_image = lower.starts_with("image/");
+            let is_video = lower.starts_with("video/");
+            let flags = ptr.flags.unwrap_or(0);
+            let is_gif =
+                lower == "image/gif" || (flags & (AttachmentPointerFlags::Gif as u32) != 0);
             SignalAttachment {
                 index,
                 content_type,
                 file_name: ptr.file_name.clone(),
                 size: ptr.size,
                 is_image,
+                is_video,
+                is_gif,
                 width: ptr.width,
                 height: ptr.height,
             }
@@ -205,12 +232,27 @@ pub(crate) fn map_attachments(pointers: &[AttachmentPointer]) -> Vec<SignalAttac
 
 pub(crate) fn attachment_preview_label(attachments: &[SignalAttachment]) -> Option<String> {
     let first = attachments.first()?;
-    if first.is_image {
-        Some(if attachments.len() > 1 {
-            format!("Photo (+{})", attachments.len() - 1)
+    let extra = attachments.len().saturating_sub(1);
+    if first.is_gif {
+        Some(if extra > 0 {
+            format!("GIF (+{extra})")
+        } else {
+            "GIF".to_string()
+        })
+    } else if first.is_image {
+        Some(if extra > 0 {
+            format!("Photo (+{extra})")
         } else {
             "Photo".to_string()
         })
+    } else if first.is_video {
+        Some(if extra > 0 {
+            format!("Video (+{extra})")
+        } else {
+            "Video".to_string()
+        })
+    } else if extra > 0 {
+        Some(format!("Attachments ({})", attachments.len()))
     } else if let Some(name) = first.file_name.as_deref().filter(|n| !n.trim().is_empty()) {
         Some(format!("Attachment: {name}"))
     } else {
@@ -225,6 +267,74 @@ pub(crate) struct ExtractedMessage {
     pub timestamp: u64,
     pub is_outgoing: bool,
     pub attachments: Vec<SignalAttachment>,
+}
+
+pub(crate) struct ExtractedReaction {
+    pub thread: Thread,
+    pub author_id: String,
+    pub target_timestamp: u64,
+    pub emoji: String,
+    pub remove: bool,
+}
+
+pub(crate) fn extract_reaction(content: &Content) -> Option<ExtractedReaction> {
+    let thread = Thread::try_from(content).ok()?;
+    let (dm, _is_sync_sent) = extract_data_message(content)?;
+    let reaction = dm.reaction.as_ref()?;
+    let target_timestamp = reaction.target_sent_timestamp?;
+    let emoji = reaction.emoji.as_deref().unwrap_or("").trim().to_owned();
+    let remove = reaction.remove.unwrap_or(false);
+    if !remove && emoji.is_empty() {
+        return None;
+    }
+    Some(ExtractedReaction {
+        thread,
+        author_id: content.metadata.sender.service_id_string(),
+        target_timestamp,
+        emoji,
+        remove,
+    })
+}
+
+pub(crate) fn summarize_reactions(
+    by_author: &std::collections::HashMap<String, String>,
+    own_id: Option<&str>,
+    contact_names: &std::collections::HashMap<String, String>,
+) -> Vec<SignalReaction> {
+    if by_author.is_empty() {
+        return Vec::new();
+    }
+    let mut grouped: std::collections::BTreeMap<&str, (usize, bool, Vec<String>)> =
+        std::collections::BTreeMap::new();
+    for (author_id, emoji) in by_author {
+        let entry = grouped.entry(emoji.as_str()).or_default();
+        entry.0 += 1;
+        let is_me = own_id.is_some_and(|me| me == author_id);
+        if is_me {
+            entry.1 = true;
+            entry.2.push("You".to_string());
+        } else {
+            let label = contact_names
+                .get(author_id)
+                .cloned()
+                .unwrap_or_else(|| author_id.clone());
+            entry.2.push(label);
+        }
+    }
+    let mut list: Vec<SignalReaction> = grouped
+        .into_iter()
+        .map(|(emoji, (count, reacted_by_me, mut senders))| {
+            senders.sort();
+            SignalReaction {
+                emoji: emoji.to_owned(),
+                count,
+                reacted_by_me,
+                senders,
+            }
+        })
+        .collect();
+    list.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.emoji.cmp(&b.emoji)));
+    list
 }
 
 pub(crate) fn extract_display_message(
@@ -265,14 +375,16 @@ pub(crate) fn guess_mime_type(file_name: &str) -> String {
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
         Some("bmp") => "image/bmp",
         Some("svg") => "image/svg+xml",
         Some("pdf") => "application/pdf",
         Some("txt" | "log" | "md") => "text/plain",
         Some("json") => "application/json",
         Some("zip") => "application/zip",
-        Some("mp4") => "video/mp4",
+        Some("mp4" | "m4v") => "video/mp4",
         Some("webm") => "video/webm",
+        Some("mov") => "video/quicktime",
         Some("mp3") => "audio/mpeg",
         Some("ogg" | "opus") => "audio/ogg",
         Some("wav") => "audio/wav",
@@ -292,6 +404,24 @@ pub(crate) fn detect_image_mime(bytes: &[u8]) -> &'static str {
         "image/webp"
     } else {
         "image/jpeg"
+    }
+}
+
+pub(crate) fn detect_media_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        "video/mp4"
+    } else if bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        "video/webm"
+    } else {
+        "application/octet-stream"
     }
 }
 
@@ -317,6 +447,7 @@ pub(crate) fn delivery_status_for(
 mod tests {
     use super::*;
     use presage::libsignal_service::protocol::Aci;
+    use std::collections::HashMap;
     use uuid::Uuid;
 
     #[test]
@@ -361,10 +492,65 @@ mod tests {
     }
 
     #[test]
-    fn mime_helpers_detect_common_types() {
+    fn mime_helpers_detect_common_types_and_video_gifs() {
         assert_eq!(guess_mime_type("photo.PNG"), "image/png");
+        assert_eq!(guess_mime_type("clip.mp4"), "video/mp4");
+        assert_eq!(guess_mime_type("loop.webm"), "video/webm");
+        assert_eq!(guess_mime_type("anim.gif"), "image/gif");
         assert_eq!(guess_mime_type("doc.pdf"), "application/pdf");
         assert_eq!(detect_image_mime(b"\x89PNG\r\n\x1a\nrest"), "image/png");
         assert_eq!(detect_image_mime(b"\xff\xd8\xff\xe0"), "image/jpeg");
+        assert_eq!(detect_media_mime(b"GIF89a..."), "image/gif");
+        assert_eq!(detect_media_mime(b"\x00\x00\x00\x18ftypmp42"), "video/mp4");
+        assert_eq!(
+            detect_media_mime(&[0x1a, 0x45, 0xdf, 0xa3, 0x9f]),
+            "video/webm"
+        );
+    }
+
+    #[test]
+    fn map_attachments_identifies_video_gifs_and_preview_labels() {
+        let pointers = vec![
+            AttachmentPointer {
+                content_type: Some("video/mp4".to_string()),
+                flags: Some(AttachmentPointerFlags::Gif as u32),
+                ..Default::default()
+            },
+            AttachmentPointer {
+                content_type: Some("image/png".to_string()),
+                ..Default::default()
+            },
+        ];
+        let mapped = map_attachments(&pointers);
+        assert_eq!(mapped.len(), 2);
+        assert!(mapped[0].is_video && mapped[0].is_gif && !mapped[0].is_image);
+        assert!(mapped[1].is_image && !mapped[1].is_gif && !mapped[1].is_video);
+        assert_eq!(
+            attachment_preview_label(&mapped).as_deref(),
+            Some("GIF (+1)")
+        );
+    }
+
+    #[test]
+    fn summarize_reactions_groups_counts_and_resolves_names() {
+        let mut by_author = HashMap::new();
+        by_author.insert("me".to_string(), "👍".to_string());
+        by_author.insert("alice".to_string(), "👍".to_string());
+        by_author.insert("bob".to_string(), "❤️".to_string());
+
+        let mut names = HashMap::new();
+        names.insert("alice".to_string(), "Alice".to_string());
+        names.insert("bob".to_string(), "Bob".to_string());
+
+        let summary = summarize_reactions(&by_author, Some("me"), &names);
+        assert_eq!(summary.len(), 2);
+        assert_eq!(summary[0].emoji, "👍");
+        assert_eq!(summary[0].count, 2);
+        assert!(summary[0].reacted_by_me);
+        assert_eq!(summary[0].senders, vec!["Alice", "You"]);
+        assert_eq!(summary[1].emoji, "❤️");
+        assert_eq!(summary[1].count, 1);
+        assert!(!summary[1].reacted_by_me);
+        assert_eq!(summary[1].senders, vec!["Bob"]);
     }
 }

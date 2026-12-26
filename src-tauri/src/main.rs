@@ -2991,6 +2991,7 @@ fn main() {
             signal::signal_get_messages,
             signal::signal_send_message,
             signal::signal_send_attachment,
+            signal::signal_send_reaction,
             signal::signal_get_avatar,
             signal::signal_get_attachment,
             signal::signal_mark_read,

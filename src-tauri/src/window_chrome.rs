@@ -52,7 +52,11 @@ pub(crate) fn snapshot(app: &AppHandle) -> Snapshot {
         .unwrap()
         .clone();
     let window = app.get_window("main");
-    let system_dark = window.as_ref().and_then(|w| w.theme().ok()) == Some(tauri::Theme::Dark);
+    let fallback_dark = window.as_ref().and_then(|w| w.theme().ok()) == Some(tauri::Theme::Dark);
+    #[cfg(windows)]
+    let system_dark = platform::system_is_dark().unwrap_or(fallback_dark);
+    #[cfg(not(windows))]
+    let system_dark = fallback_dark;
     let theme = match settings.get("theme").and_then(serde_json::Value::as_str) {
         Some("light") => "light",
         Some("oled") => "oled",
@@ -99,11 +103,12 @@ pub(crate) fn content_top(app: &AppHandle) -> f64 {
 }
 
 pub(crate) fn refresh(app: &AppHandle) {
-    if !app
+    let enabled = app
         .state::<WindowChromeState>()
         .enabled
-        .load(Ordering::Acquire)
-    {
+        .load(Ordering::Acquire);
+    #[cfg(not(windows))]
+    if !enabled {
         return;
     }
     let handle = app.clone();
@@ -112,6 +117,9 @@ pub(crate) fn refresh(app: &AppHandle) {
         #[cfg(windows)]
         if let Err(error) = platform::colors(&handle) {
             crate::startup_diagnostics::log("primary", "titlebar.colors.error", &error);
+        }
+        if !enabled {
+            return;
         }
         if let Err(error) = handle.emit_to(
             EventTarget::webview(LABEL),

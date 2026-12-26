@@ -5,6 +5,7 @@ import {
     SIGNAL_RECIPE_ID,
     onSignalLinkingUri,
     onSignalMessageReceived,
+    onSignalReactionUpdated,
     onSignalReceiptUpdated,
     onSignalStatusChanged,
     onSignalSyncProgress,
@@ -17,6 +18,7 @@ import {
     signalMarkRead,
     signalSendAttachment,
     signalSendMessage,
+    signalSendReaction,
     signalSetUnread,
     signalStartLinking,
     signalSyncContacts,
@@ -63,18 +65,53 @@ describe("signalApi", () => {
 
         await signalSendAttachment({
             threadId: "contact:abc",
-            body: "Photo",
-            filePath: "/tmp/a.png",
-            fileName: "a.png",
+            body: "Photos & GIF",
+            attachments: [
+                { filePath: "/tmp/a.png", fileName: "a.png" },
+                {
+                    filePath: "/tmp/loop.mp4",
+                    fileName: "loop.mp4",
+                    contentType: "video/mp4",
+                    isGif: true,
+                },
+            ],
         });
         expect(invoke).toHaveBeenCalledWith("signal_send_attachment", {
             payload: {
                 threadId: "contact:abc",
-                body: "Photo",
-                filePath: "/tmp/a.png",
-                fileName: "a.png",
-                contentType: null,
-                dataBase64: null,
+                body: "Photos & GIF",
+                attachments: [
+                    {
+                        filePath: "/tmp/a.png",
+                        fileName: "a.png",
+                        contentType: null,
+                        dataBase64: null,
+                        isGif: false,
+                    },
+                    {
+                        filePath: "/tmp/loop.mp4",
+                        fileName: "loop.mp4",
+                        contentType: "video/mp4",
+                        dataBase64: null,
+                        isGif: true,
+                    },
+                ],
+            },
+        });
+
+        await signalSendReaction({
+            threadId: "contact:abc",
+            targetAuthorId: "abc",
+            targetTimestamp: 1700000000000,
+            emoji: "👍",
+        });
+        expect(invoke).toHaveBeenCalledWith("signal_send_reaction", {
+            payload: {
+                threadId: "contact:abc",
+                targetAuthorId: "abc",
+                targetTimestamp: 1700000000000,
+                emoji: "👍",
+                remove: false,
             },
         });
 
@@ -116,6 +153,7 @@ describe("signalApi", () => {
         const onMsg = vi.fn();
         const onThreads = vi.fn();
         const onReceipt = vi.fn();
+        const onReaction = vi.fn();
         const onProgress = vi.fn();
 
         await onSignalLinkingUri(onUri);
@@ -123,6 +161,7 @@ describe("signalApi", () => {
         await onSignalMessageReceived(onMsg);
         await onSignalThreadsUpdated(onThreads);
         await onSignalReceiptUpdated(onReceipt);
+        await onSignalReactionUpdated(onReaction);
         await onSignalSyncProgress(onProgress);
 
         listeners.get("signal_linking_uri")?.({ payload: { uri: "sgnl://linkdevice?uuid=1", qr_svg: "<svg/>" } });
@@ -130,6 +169,13 @@ describe("signalApi", () => {
         listeners.get("signal_threads_updated")?.({ payload: {} });
         listeners.get("signal_receipt_updated")?.({
             payload: { thread_id: "contact:abc", delivered_until: 10, read_until: 10 },
+        });
+        listeners.get("signal_reaction_updated")?.({
+            payload: {
+                thread_id: "contact:abc",
+                target_timestamp: 1,
+                reactions: [{ emoji: "👍", count: 1, reacted_by_me: true, senders: ["You"] }],
+            },
         });
         listeners.get("signal_sync_progress")?.({
             payload: { stage: "importing_history", detail: "Importing…" },
@@ -147,6 +193,7 @@ describe("signalApi", () => {
                     is_outgoing: false,
                     delivery_status: "received",
                     attachments: [],
+                    reactions: [],
                 },
             },
         });
@@ -158,6 +205,11 @@ describe("signalApi", () => {
             thread_id: "contact:abc",
             delivered_until: 10,
             read_until: 10,
+        });
+        expect(onReaction).toHaveBeenCalledWith({
+            thread_id: "contact:abc",
+            target_timestamp: 1,
+            reactions: [{ emoji: "👍", count: 1, reacted_by_me: true, senders: ["You"] }],
         });
         expect(onProgress).toHaveBeenCalledWith({
             stage: "importing_history",

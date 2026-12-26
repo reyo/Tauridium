@@ -79,6 +79,7 @@ commands.allow = [
   "signal_get_messages",
   "signal_send_message",
   "signal_send_attachment",
+  "signal_send_reaction",
   "signal_get_avatar",
   "signal_get_attachment",
   "signal_mark_read",

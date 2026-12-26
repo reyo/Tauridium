@@ -11,7 +11,9 @@ use presage::libsignal_service::content::{
     Content, ContentBody, DataMessage, Metadata, SyncMessage,
 };
 use presage::libsignal_service::libsignal_account_keys::BackupKey;
-use presage::libsignal_service::proto::attachment_pointer::AttachmentIdentifier;
+use presage::libsignal_service::proto::attachment_pointer::{
+    AttachmentIdentifier, Flags as AttachmentPointerFlags,
+};
 use presage::libsignal_service::proto::sync_message::{self, Content as SyncContent};
 use presage::libsignal_service::proto::{AttachmentPointer, GroupContextV2};
 use presage::libsignal_service::protocol::{Aci, ServiceId};
@@ -559,6 +561,22 @@ fn parse_backup_attachments(std_msg: &Value) -> Vec<AttachmentPointer> {
             _ => (None, None, None, None),
         };
 
+        let flags = match item.get("flag") {
+            Some(Value::String(s)) => match s.as_str() {
+                "GIF" => Some(AttachmentPointerFlags::Gif as u32),
+                "BORDERLESS" => Some(AttachmentPointerFlags::Borderless as u32),
+                "VOICE_MESSAGE" => Some(AttachmentPointerFlags::VoiceMessage as u32),
+                _ => None,
+            },
+            Some(Value::Number(n)) => match n.as_u64() {
+                Some(3) => Some(AttachmentPointerFlags::Gif as u32),
+                Some(2) => Some(AttachmentPointerFlags::Borderless as u32),
+                Some(1) => Some(AttachmentPointerFlags::VoiceMessage as u32),
+                _ => None,
+            },
+            _ => None,
+        };
+
         pointers.push(AttachmentPointer {
             attachment_identifier,
             client_uuid,
@@ -568,6 +586,7 @@ fn parse_backup_attachments(std_msg: &Value) -> Vec<AttachmentPointer> {
             size,
             content_type,
             file_name,
+            flags,
             width: json_u32(ptr.get("width")),
             height: json_u32(ptr.get("height")),
             caption: ptr
@@ -579,6 +598,52 @@ fn parse_backup_attachments(std_msg: &Value) -> Vec<AttachmentPointer> {
     }
 
     pointers
+}
+
+fn import_backup_reactions(
+    std_msg: &Value,
+    thread_id: &str,
+    date_sent: u64,
+    recipients: &HashMap<u64, BackupRecipient>,
+    meta: &mut SignalMeta,
+) {
+    let Some(raw_list) = std_msg.get("reactions").and_then(Value::as_array) else {
+        return;
+    };
+    let mut entries: Vec<(u64, String, String)> = Vec::with_capacity(raw_list.len());
+    for reaction in raw_list {
+        let Some(emoji) = reaction
+            .get("emoji")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+        else {
+            continue;
+        };
+        let Some(author_service_id) = json_u64(reaction.get("authorId"))
+            .and_then(|aid| recipients.get(&aid))
+            .and_then(|r| match r {
+                BackupRecipient::SelfNote(id) | BackupRecipient::Contact { service_id: id } => {
+                    Some(*id)
+                }
+                BackupRecipient::Group { .. } => None,
+            })
+        else {
+            continue;
+        };
+        let sort_order = json_u64(reaction.get("sortOrder"))
+            .or_else(|| json_u64(reaction.get("sentTimestamp")))
+            .unwrap_or(0);
+        entries.push((
+            sort_order,
+            author_service_id.service_id_string(),
+            emoji.to_owned(),
+        ));
+    }
+    entries.sort_by_key(|(order, _, _)| *order);
+    for (_, author_id, emoji) in entries {
+        meta.apply_reaction(thread_id, date_sent, &author_id, &emoji, false);
+    }
 }
 
 async fn import_chat_item(
@@ -629,6 +694,7 @@ async fn import_chat_item(
         .unwrap_or(own_service_id);
 
     let thread_id = encode_thread_id(thread);
+    import_backup_reactions(std_msg, &thread_id, date_sent, recipients, meta);
     let ts_chrono =
         chrono::DateTime::from_timestamp_millis(date_sent as i64).unwrap_or_else(chrono::Utc::now);
 

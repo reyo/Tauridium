@@ -15,9 +15,10 @@ use meta::{
 use presage::libsignal_service::attachment_cipher::decrypt_in_place;
 use presage::libsignal_service::configuration::SignalServers;
 use presage::libsignal_service::content::{
-    Content, ContentBody, DataMessage, GroupContextV2, ReceiptMessage, SyncMessage,
+    Content, ContentBody, DataMessage, GroupContextV2, Reaction, ReceiptMessage, SyncMessage,
 };
 use presage::libsignal_service::prelude::{GroupMasterKey, GroupSecretParams, ProfileKey};
+use presage::libsignal_service::proto::attachment_pointer::Flags as AttachmentPointerFlags;
 use presage::libsignal_service::proto::sync_message::Content as SyncContent;
 use presage::libsignal_service::proto::{
     addressable_message, conversation_identifier, receipt_message, sync_message,
@@ -42,19 +43,22 @@ use tauri::{AppHandle, Emitter, EventTarget, Manager, State};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use types::{
-    attachment_preview_label, delivery_status_for, detect_image_mime, encode_hex, encode_thread_id,
-    extract_data_message, extract_display_message, guess_mime_type, make_message_id,
-    map_attachments, parse_thread_id, render_qr_svg, EVENT_LINKING_URI, EVENT_MESSAGE_RECEIVED,
+    attachment_preview_label, delivery_status_for, detect_image_mime, detect_media_mime,
+    encode_hex, encode_thread_id, extract_data_message, extract_display_message, extract_reaction,
+    guess_mime_type, make_message_id, map_attachments, parse_thread_id, render_qr_svg,
+    summarize_reactions, EVENT_LINKING_URI, EVENT_MESSAGE_RECEIVED, EVENT_REACTION_UPDATED,
     EVENT_RECEIPT_UPDATED, EVENT_STATUS_CHANGED, EVENT_THREADS_UPDATED,
 };
 pub(crate) use types::{
     SignalAttachmentData, SignalConnectionStatus, SignalLinkingUriEvent, SignalMessage,
-    SignalMessageReceivedEvent, SignalReceiptUpdatedEvent, SignalStatusChangedEvent,
-    SignalStatusResponse, SignalThreadSummary, SIGNAL_RECIPE_ID,
+    SignalMessageReceivedEvent, SignalReaction, SignalReactionUpdatedEvent,
+    SignalReceiptUpdatedEvent, SignalStatusChangedEvent, SignalStatusResponse, SignalThreadSummary,
+    SIGNAL_RECIPE_ID,
 };
 
 const DEFAULT_DEVICE_NAME: &str = "Tauridium";
 const MAX_MESSAGES_LIMIT: usize = 200;
+const MAX_ATTACHMENTS_PER_MESSAGE: usize = 32;
 const MAX_ATTACHMENT_BYTES: usize = 100 * 1024 * 1024;
 const MAX_CACHED_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 const BACKFILL_TIMEOUT_SECS: u64 = 45;
@@ -80,13 +84,33 @@ struct SignalInner {
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct SendAttachmentArgs {
-    thread_id: String,
-    body: Option<String>,
+pub(crate) struct AttachmentInput {
     file_path: Option<String>,
     file_name: Option<String>,
     content_type: Option<String>,
     data_base64: Option<String>,
+    #[serde(default)]
+    is_gif: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SendAttachmentArgs {
+    thread_id: String,
+    body: Option<String>,
+    #[serde(default)]
+    attachments: Vec<AttachmentInput>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SendReactionArgs {
+    thread_id: String,
+    target_author_id: String,
+    target_timestamp: u64,
+    emoji: String,
+    #[serde(default)]
+    remove: bool,
 }
 
 enum WorkerCommand {
@@ -112,6 +136,10 @@ enum WorkerCommand {
     SendAttachment {
         args: SendAttachmentArgs,
         reply: oneshot::Sender<Result<SignalMessage, String>>,
+    },
+    SendReaction {
+        args: SendReactionArgs,
+        reply: oneshot::Sender<Result<Vec<SignalReaction>, String>>,
     },
     GetAvatar {
         thread_id: String,
@@ -257,6 +285,11 @@ fn run_worker_thread(
                 WorkerCommand::SendAttachment { args, reply } => {
                     tokio::task::spawn_local(async move {
                         let _ = reply.send(handle_send_attachment(app, inner, args).await);
+                    });
+                }
+                WorkerCommand::SendReaction { args, reply } => {
+                    tokio::task::spawn_local(async move {
+                        let _ = reply.send(handle_send_reaction(app, inner, args).await);
                     });
                 }
                 WorkerCommand::GetAvatar { thread_id, reply } => {
@@ -691,6 +724,16 @@ async fn handle_start_linking(
                                 for (tid, ts) in meta_copy.outgoing_read {
                                     guard.meta.record_read(&tid, ts);
                                 }
+                                for (tid, by_msg) in meta_copy.reactions {
+                                    let target_thread =
+                                        guard.meta.reactions.entry(tid).or_default();
+                                    for (ts, by_author) in by_msg {
+                                        let target_msg = target_thread.entry(ts).or_default();
+                                        for (author, emoji) in by_author {
+                                            target_msg.entry(author).or_insert(emoji);
+                                        }
+                                    }
+                                }
                                 guard.blocked = blocked.clone();
                                 guard.latest_cache.clear();
                                 guard.meta.hidden.clone()
@@ -973,7 +1016,35 @@ async fn process_received_content(
         }
     }
 
-    // 3. Handle incoming or synced-outgoing display messages.
+    // 3. Handle incoming or synced-outgoing message reactions.
+    if let Some(reaction) = extract_reaction(content) {
+        let thread_id = encode_thread_id(&reaction.thread);
+        let changed = inner.lock().unwrap().meta.apply_reaction(
+            &thread_id,
+            reaction.target_timestamp,
+            &reaction.author_id,
+            &reaction.emoji,
+            reaction.remove,
+        );
+        if changed {
+            persist_meta(app, inner);
+        }
+        let reactions =
+            resolve_reactions_for_message(manager, inner, &thread_id, reaction.target_timestamp)
+                .await;
+        emit_to_main(
+            app,
+            EVENT_REACTION_UPDATED,
+            &SignalReactionUpdatedEvent {
+                thread_id,
+                target_timestamp: reaction.target_timestamp,
+                reactions,
+            },
+        );
+        return;
+    }
+
+    // 4. Handle incoming or synced-outgoing display messages.
     let Some(extracted) = extract_display_message(content, Some(own_aci)) else {
         return;
     };
@@ -1011,6 +1082,8 @@ async fn process_received_content(
             .unwrap_or_else(|| "New message".to_string())
     };
 
+    let reactions =
+        resolve_reactions_for_message(manager, inner, &thread_id, extracted.timestamp).await;
     let message = SignalMessage {
         id: make_message_id(extracted.timestamp, &extracted.sender_id),
         thread_id: thread_id.clone(),
@@ -1021,6 +1094,7 @@ async fn process_received_content(
         is_outgoing: extracted.is_outgoing,
         delivery_status,
         attachments: extracted.attachments,
+        reactions,
     };
 
     if !message.is_outgoing {
@@ -1404,9 +1478,38 @@ async fn handle_get_messages(
     }
     .map_err(|error| format!("Unable to load Signal messages: {error}"))?;
 
+    let raw_contents: Vec<Content> = raw_iter.flatten().collect();
+
+    // Fold any reaction rows stored in SQLite chronologically, then overlay meta.reactions
+    // (which includes backup-imported and live reactions outside the current page window).
+    let mut reactions_by_ts: HashMap<u64, HashMap<String, String>> = HashMap::new();
+    for content in raw_contents.iter().rev() {
+        if let Some(reaction) = extract_reaction(content) {
+            if reaction.remove || reaction.emoji.is_empty() {
+                if let Some(by_author) = reactions_by_ts.get_mut(&reaction.target_timestamp) {
+                    by_author.remove(&reaction.author_id);
+                }
+            } else {
+                reactions_by_ts
+                    .entry(reaction.target_timestamp)
+                    .or_default()
+                    .insert(reaction.author_id, reaction.emoji);
+            }
+        }
+    }
+    if let Some(meta_thread_reactions) = inner.lock().unwrap().meta.reactions.get(thread_id) {
+        for (ts, by_author) in meta_thread_reactions {
+            let entry = reactions_by_ts.entry(*ts).or_default();
+            for (author, emoji) in by_author {
+                entry.insert(author.clone(), emoji.clone());
+            }
+        }
+    }
+    let own_id_str = own_id.map(|id| id.service_id_string());
+
     let mut messages = Vec::with_capacity(limit);
-    for content in raw_iter.flatten() {
-        let Some(extracted) = extract_display_message(&content, own_id) else {
+    for content in &raw_contents {
+        let Some(extracted) = extract_display_message(content, own_id) else {
             continue;
         };
         let sender_name = if extracted.is_outgoing {
@@ -1423,6 +1526,10 @@ async fn handle_get_messages(
             delivered_until,
             read_until,
         );
+        let reactions = reactions_by_ts
+            .get(&extracted.timestamp)
+            .map(|by_author| summarize_reactions(by_author, own_id_str.as_deref(), &contact_names))
+            .unwrap_or_default();
         messages.push(SignalMessage {
             id: make_message_id(extracted.timestamp, &extracted.sender_id),
             thread_id: thread_id.to_owned(),
@@ -1433,6 +1540,7 @@ async fn handle_get_messages(
             is_outgoing: extracted.is_outgoing,
             delivery_status,
             attachments: extracted.attachments,
+            reactions,
         });
         if messages.len() >= limit {
             break;
@@ -1491,7 +1599,40 @@ async fn handle_send_message(
         is_outgoing: true,
         delivery_status: "sent".to_string(),
         attachments: Vec::new(),
+        reactions: Vec::new(),
     })
+}
+
+async fn resolve_reactions_for_message(
+    manager: &SignalManager<SqliteStore, Registered>,
+    inner: &Arc<Mutex<SignalInner>>,
+    thread_id: &str,
+    target_timestamp: u64,
+) -> Vec<SignalReaction> {
+    let by_author = inner
+        .lock()
+        .unwrap()
+        .meta
+        .reactions
+        .get(thread_id)
+        .and_then(|m| m.get(&target_timestamp))
+        .cloned()
+        .unwrap_or_default();
+    if by_author.is_empty() {
+        return Vec::new();
+    }
+    let own_id = ServiceId::from(manager.registration_data().service_ids.aci()).service_id_string();
+    let mut names = HashMap::with_capacity(by_author.len());
+    for author_id in by_author.keys() {
+        if author_id == &own_id {
+            continue;
+        }
+        if let Some(sid) = ServiceId::parse_from_service_id_string(author_id) {
+            let name = resolve_sender_name(manager, &sid).await;
+            names.insert(author_id.clone(), name);
+        }
+    }
+    summarize_reactions(&by_author, Some(&own_id), &names)
 }
 
 async fn handle_send_attachment(
@@ -1499,76 +1640,131 @@ async fn handle_send_attachment(
     inner: Arc<Mutex<SignalInner>>,
     args: SendAttachmentArgs,
 ) -> Result<SignalMessage, String> {
+    if args.attachments.is_empty() {
+        return Err("No attachment file or data provided".to_string());
+    }
+    if args.attachments.len() > MAX_ATTACHMENTS_PER_MESSAGE {
+        return Err(format!(
+            "At most {MAX_ATTACHMENTS_PER_MESSAGE} attachments can be sent in one message"
+        ));
+    }
+
     let mut manager = require_manager(&inner)?;
     let thread = parse_thread_id(&args.thread_id)?;
 
-    let (bytes, file_name, content_type) = if let Some(path_str) = args.file_path {
-        let path = PathBuf::from(&path_str);
-        let bytes = tokio::task::spawn_blocking(move || std::fs::read(&path))
-            .await
-            .map_err(|error| format!("Attachment reader failed: {error}"))?
-            .map_err(|error| format!("Unable to read selected attachment file: {error}"))?;
-        let name = args.file_name.or_else(|| {
-            PathBuf::from(&path_str)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_owned)
-        });
-        let mime = args
-            .content_type
-            .filter(|c| !c.trim().is_empty())
-            .unwrap_or_else(|| {
-                name.as_deref()
-                    .map(guess_mime_type)
-                    .unwrap_or_else(|| "application/octet-stream".to_string())
+    let mut prepared: Vec<(AttachmentSpec, Vec<u8>, bool)> =
+        Vec::with_capacity(args.attachments.len());
+    for item in args.attachments {
+        let (bytes, file_name, content_type) = if let Some(path_str) = item.file_path {
+            let path = PathBuf::from(&path_str);
+            let bytes = tokio::task::spawn_blocking(move || std::fs::read(&path))
+                .await
+                .map_err(|error| format!("Attachment reader failed: {error}"))?
+                .map_err(|error| format!("Unable to read selected attachment file: {error}"))?;
+            let name = item.file_name.or_else(|| {
+                PathBuf::from(&path_str)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_owned)
             });
-        (bytes, name, mime)
-    } else if let Some(b64) = args.data_base64 {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(b64.trim())
-            .map_err(|error| format!("Unable to decode attachment bytes: {error}"))?;
-        let name = args
-            .file_name
-            .or_else(|| Some("attachment.png".to_string()));
-        let mime = args
-            .content_type
-            .filter(|c| !c.trim().is_empty())
-            .unwrap_or_else(|| {
-                name.as_deref()
-                    .map(guess_mime_type)
-                    .unwrap_or_else(|| detect_image_mime(&bytes).to_string())
+            let mime = item
+                .content_type
+                .filter(|c| !c.trim().is_empty())
+                .unwrap_or_else(|| {
+                    let guessed = name
+                        .as_deref()
+                        .map(guess_mime_type)
+                        .unwrap_or_else(|| "application/octet-stream".to_string());
+                    if guessed == "application/octet-stream" {
+                        detect_media_mime(&bytes).to_string()
+                    } else {
+                        guessed
+                    }
+                });
+            (bytes, name, mime)
+        } else if let Some(b64) = item.data_base64 {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .map_err(|error| format!("Unable to decode attachment bytes: {error}"))?;
+            let name = item.file_name;
+            let mime = item
+                .content_type
+                .filter(|c| !c.trim().is_empty())
+                .unwrap_or_else(|| {
+                    let guessed = name
+                        .as_deref()
+                        .map(guess_mime_type)
+                        .unwrap_or_else(|| "application/octet-stream".to_string());
+                    if guessed == "application/octet-stream" {
+                        detect_media_mime(&bytes).to_string()
+                    } else {
+                        guessed
+                    }
+                });
+            let name = name.or_else(|| {
+                Some(
+                    match mime.as_str() {
+                        "image/gif" => "attachment.gif",
+                        "video/mp4" => "attachment.mp4",
+                        "video/webm" => "attachment.webm",
+                        _ => "attachment.png",
+                    }
+                    .to_string(),
+                )
             });
-        (bytes, name, mime)
-    } else {
-        return Err("No attachment file or data provided".to_string());
-    };
+            (bytes, name, mime)
+        } else {
+            return Err("No attachment file or data provided".to_string());
+        };
 
-    if bytes.is_empty() {
-        return Err("Attachment file is empty".to_string());
+        if bytes.is_empty() {
+            return Err("Attachment file is empty".to_string());
+        }
+        if bytes.len() > MAX_ATTACHMENT_BYTES {
+            return Err("Attachment exceeds the 100 MB limit".to_string());
+        }
+
+        let is_gif = item.is_gif || content_type.eq_ignore_ascii_case("image/gif");
+        let spec = AttachmentSpec {
+            content_type,
+            length: bytes.len(),
+            file_name,
+            preview: None,
+            voice_note: None,
+            borderless: None,
+            width: None,
+            height: None,
+            caption: None,
+            blur_hash: None,
+        };
+        prepared.push((spec, bytes, is_gif));
     }
-    if bytes.len() > MAX_ATTACHMENT_BYTES {
-        return Err("Attachment exceeds the 100 MB limit".to_string());
-    }
 
-    let spec = AttachmentSpec {
-        content_type: content_type.clone(),
-        length: bytes.len(),
-        file_name: file_name.clone(),
-        preview: None,
-        voice_note: None,
-        borderless: None,
-        width: None,
-        height: None,
-        caption: None,
-        blur_hash: None,
-    };
+    let gif_flags: Vec<bool> = prepared.iter().map(|(_, _, is_gif)| *is_gif).collect();
+    let cacheable_bytes: Vec<Option<Vec<u8>>> = prepared
+        .iter()
+        .map(|(_, bytes, _)| (bytes.len() <= MAX_CACHED_ATTACHMENT_BYTES).then(|| bytes.clone()))
+        .collect();
+    let upload_items: Vec<(AttachmentSpec, Vec<u8>)> = prepared
+        .into_iter()
+        .map(|(spec, bytes, _)| (spec, bytes))
+        .collect();
 
-    let pointer = manager
-        .upload_attachment(spec, bytes)
+    let upload_results = manager
+        .upload_attachments(upload_items)
         .await
-        .map_err(|error| format!("Unable to upload Signal attachment: {error}"))?
-        .map_err(|error| format!("Unable to finalize Signal attachment upload: {error}"))?;
-    let attachments_dto = map_attachments(std::slice::from_ref(&pointer));
+        .map_err(|error| format!("Unable to upload Signal attachments: {error}"))?;
+
+    let mut pointers = Vec::with_capacity(upload_results.len());
+    for (upload, is_gif) in upload_results.into_iter().zip(gif_flags) {
+        let mut pointer = upload
+            .map_err(|error| format!("Unable to finalize Signal attachment upload: {error}"))?;
+        if is_gif {
+            pointer.flags = Some(pointer.flags.unwrap_or(0) | (AttachmentPointerFlags::Gif as u32));
+        }
+        pointers.push(pointer);
+    }
+    let attachments_dto = map_attachments(&pointers);
 
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1582,7 +1778,7 @@ async fn handle_send_attachment(
 
     let data_message = DataMessage {
         body: body_trimmed.clone(),
-        attachments: vec![pointer],
+        attachments: pointers,
         timestamp: Some(timestamp),
         ..Default::default()
     };
@@ -1597,6 +1793,21 @@ async fn handle_send_attachment(
             .await
             .map_err(|error| format!("Unable to send Signal group attachment: {error}"))?,
     };
+
+    // Best-effort cache of sent media so reopening/reloading renders instantly without CDN roundtrips.
+    for (index, bytes_opt) in cacheable_bytes.into_iter().enumerate() {
+        if let (Some(bytes), Some(cache_path)) = (
+            bytes_opt,
+            attachment_cache_path(&app, &args.thread_id, timestamp, index),
+        ) {
+            tokio::task::spawn_blocking(move || {
+                if let Some(parent) = cache_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(cache_path, bytes);
+            });
+        }
+    }
 
     let preview = body_trimmed
         .clone()
@@ -1615,7 +1826,104 @@ async fn handle_send_attachment(
         is_outgoing: true,
         delivery_status: "sent".to_string(),
         attachments: attachments_dto,
+        reactions: Vec::new(),
     })
+}
+
+async fn handle_send_reaction(
+    app: AppHandle,
+    inner: Arc<Mutex<SignalInner>>,
+    args: SendReactionArgs,
+) -> Result<Vec<SignalReaction>, String> {
+    let mut manager = require_manager(&inner)?;
+    let thread = parse_thread_id(&args.thread_id)?;
+    let target_author = ServiceId::parse_from_service_id_string(&args.target_author_id)
+        .ok_or_else(|| {
+            format!(
+                "Invalid reaction target author id: {}",
+                args.target_author_id
+            )
+        })?;
+
+    let own_id = ServiceId::from(manager.registration_data().service_ids.aci()).service_id_string();
+    let mut emoji = args.emoji.trim().to_string();
+    if emoji.is_empty() && args.remove {
+        emoji = inner
+            .lock()
+            .unwrap()
+            .meta
+            .reactions
+            .get(&args.thread_id)
+            .and_then(|m| m.get(&args.target_timestamp))
+            .and_then(|authors| authors.get(&own_id))
+            .cloned()
+            .unwrap_or_default();
+    }
+    if emoji.is_empty() {
+        return Err("Reaction emoji cannot be empty".to_string());
+    }
+
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| format!("System clock error: {error}"))?
+        .as_millis() as u64;
+
+    let target_author_aci_binary = match target_author {
+        ServiceId::Aci(aci) => Some(ServiceId::from(aci).service_id_binary()),
+        _ => None,
+    };
+
+    let data_message = DataMessage {
+        reaction: Some(Reaction {
+            emoji: Some(emoji.clone()),
+            remove: Some(args.remove),
+            target_author_aci: Some(target_author.service_id_string()),
+            target_author_aci_binary,
+            target_sent_timestamp: Some(args.target_timestamp),
+        }),
+        timestamp: Some(timestamp),
+        ..Default::default()
+    };
+
+    match &thread {
+        Thread::Contact(service_id) => {
+            manager
+                .send_message(*service_id, data_message, timestamp)
+                .await
+                .map_err(|error| format!("Unable to send Signal reaction: {error}"))?;
+        }
+        Thread::Group(master_key) => {
+            manager
+                .send_message_to_group(master_key, data_message, timestamp)
+                .await
+                .map_err(|error| format!("Unable to send Signal group reaction: {error}"))?;
+        }
+    }
+
+    let changed = inner.lock().unwrap().meta.apply_reaction(
+        &args.thread_id,
+        args.target_timestamp,
+        &own_id,
+        &emoji,
+        args.remove,
+    );
+    if changed {
+        persist_meta(&app, &inner);
+    }
+
+    let reactions =
+        resolve_reactions_for_message(&manager, &inner, &args.thread_id, args.target_timestamp)
+            .await;
+    emit_to_main(
+        &app,
+        EVENT_REACTION_UPDATED,
+        &SignalReactionUpdatedEvent {
+            thread_id: args.thread_id,
+            target_timestamp: args.target_timestamp,
+            reactions: reactions.clone(),
+        },
+    );
+    Ok(reactions)
 }
 
 async fn handle_get_avatar(
@@ -2245,6 +2553,19 @@ pub(crate) async fn signal_send_attachment(
     payload: SendAttachmentArgs,
 ) -> Result<SignalMessage, String> {
     request_worker(app, &state, |reply| WorkerCommand::SendAttachment {
+        args: payload,
+        reply,
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn signal_send_reaction(
+    app: AppHandle,
+    state: State<'_, SignalState>,
+    payload: SendReactionArgs,
+) -> Result<Vec<SignalReaction>, String> {
+    request_worker(app, &state, |reply| WorkerCommand::SendReaction {
         args: payload,
         reply,
     })

@@ -5,6 +5,7 @@
     import {
         onSignalLinkingUri,
         onSignalMessageReceived,
+        onSignalReactionUpdated,
         onSignalReceiptUpdated,
         onSignalStatusChanged,
         onSignalSyncProgress,
@@ -17,6 +18,7 @@
         signalMarkRead,
         signalSendAttachment,
         signalSendMessage,
+        signalSendReaction,
         signalSetUnread,
         signalStartLinking,
         signalSyncContacts,
@@ -33,18 +35,30 @@
     }
 
     interface PendingAttachment {
+        id: string;
         filePath?: string;
         fileName: string;
         contentType?: string;
         dataBase64?: string;
         previewUrl?: string;
+        isVideo?: boolean;
+        isGif?: boolean;
+    }
+
+    interface LightboxMedia {
+        url: string;
+        isVideo: boolean;
+        isGif: boolean;
     }
 
     let { active = true, confirmUnlink }: Props = $props();
 
     const PAGE_SIZE = 50;
+    const MAX_PENDING_ATTACHMENTS = 32;
+    const MAX_AUTO_VIDEO_BYTES = 10 * 1024 * 1024;
     const MAX_AVATAR_CONCURRENCY = 3;
-    const MAX_IMAGE_CONCURRENCY = 2;
+    const MAX_MEDIA_CONCURRENCY = 2;
+    const QUICK_REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🙏", "🔥", "🎉"];
     const AVATAR_PALETTE = [
         "#3a76f0",
         "#635bff",
@@ -81,8 +95,13 @@
     let hasMoreMessages = $state(false);
 
     let draft = $state("");
-    let pendingAttachment = $state<PendingAttachment | null>(null);
+    let pendingAttachments = $state<PendingAttachment[]>([]);
+    let pendingSeq = 0;
     let sending = $state(false);
+
+    let reactionPickerMsgId = $state<string | null>(null);
+    let customReactionInput = $state("");
+    let reactionBusy = $state<Record<string, boolean>>({});
 
     let avatars = $state<Record<string, string | null>>({});
     const avatarInFlight = new Set<string>();
@@ -92,9 +111,10 @@
     let attachmentPreviews = $state<Record<string, string>>({});
     let attachmentBusy = $state<Record<string, boolean>>({});
     const attachmentQueued = new Set<string>();
-    const imageQueue: { threadId: string; timestamp: number; index: number; key: string }[] = [];
-    let imageWorkers = 0;
-    let lightboxUrl = $state<string | null>(null);
+    const mediaQueue: { threadId: string; timestamp: number; index: number; key: string }[] = [];
+    const objectUrls = new Set<string>();
+    let mediaWorkers = 0;
+    let lightbox = $state<LightboxMedia | null>(null);
 
     let messageListEl = $state<HTMLDivElement | null>(null);
     const unlisteners: UnlistenFn[] = [];
@@ -200,6 +220,71 @@
         return `${threadId}:${timestamp}:${index}`;
     }
 
+    function trackObjectUrl(url: string): string {
+        objectUrls.add(url);
+        return url;
+    }
+
+    function revokeObjectUrl(url: string | undefined) {
+        if (!url || !url.startsWith("blob:")) return;
+        URL.revokeObjectURL(url);
+        objectUrls.delete(url);
+    }
+
+    function revokeAllObjectUrls() {
+        for (const url of objectUrls) {
+            URL.revokeObjectURL(url);
+        }
+        objectUrls.clear();
+    }
+
+    function createBlobUrlFromBase64(base64: string, contentType: string): string {
+        const binary = atob(base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+            bytes[i] = binary.charCodeAt(i);
+        }
+        return trackObjectUrl(URL.createObjectURL(new Blob([bytes], { type: contentType })));
+    }
+
+    function guessMimeFromFileName(fileName: string): string {
+        const ext = fileName.split(".").pop()?.toLowerCase() ?? "";
+        switch (ext) {
+            case "gif":
+                return "image/gif";
+            case "png":
+                return "image/png";
+            case "jpg":
+            case "jpeg":
+                return "image/jpeg";
+            case "webp":
+                return "image/webp";
+            case "avif":
+                return "image/avif";
+            case "mp4":
+            case "m4v":
+                return "video/mp4";
+            case "webm":
+                return "video/webm";
+            case "mov":
+                return "video/quicktime";
+            default:
+                return "";
+        }
+    }
+
+    function previewLabelForMessage(msg: SignalMessage): string {
+        if (msg.body) return msg.body;
+        const first = msg.attachments[0];
+        if (!first) return "Message";
+        const extra = msg.attachments.length - 1;
+        if (first.is_gif) return extra > 0 ? `GIF (+${extra})` : "GIF";
+        if (first.is_image) return extra > 0 ? `Photo (+${extra})` : "Photo";
+        if (first.is_video) return extra > 0 ? `Video (+${extra})` : "Video";
+        if (extra > 0) return `Attachments (${msg.attachments.length})`;
+        return first.file_name ? `Attachment: ${first.file_name}` : "Attachment";
+    }
+
     function pumpAvatarQueue() {
         while (avatarWorkers < MAX_AVATAR_CONCURRENCY && avatarQueue.length > 0) {
             const threadId = avatarQueue.shift();
@@ -230,15 +315,17 @@
         pumpAvatarQueue();
     }
 
-    function pumpImageQueue() {
-        while (imageWorkers < MAX_IMAGE_CONCURRENCY && imageQueue.length > 0) {
-            const job = imageQueue.shift();
+    function pumpMediaQueue() {
+        while (mediaWorkers < MAX_MEDIA_CONCURRENCY && mediaQueue.length > 0) {
+            const job = mediaQueue.shift();
             if (!job || job.key in attachmentPreviews) continue;
-            imageWorkers += 1;
+            mediaWorkers += 1;
             attachmentBusy = { ...attachmentBusy, [job.key]: true };
             void signalGetAttachment(job.threadId, job.timestamp, job.index)
                 .then((data) => {
-                    const uri = `data:${data.content_type};base64,${data.data_base64}`;
+                    const uri = data.content_type.toLowerCase().startsWith("video/")
+                        ? createBlobUrlFromBase64(data.data_base64, data.content_type)
+                        : `data:${data.content_type};base64,${data.data_base64}`;
                     attachmentPreviews = { ...attachmentPreviews, [job.key]: uri };
                 })
                 .catch(() => {})
@@ -247,21 +334,25 @@
                     const nextBusy = { ...attachmentBusy };
                     delete nextBusy[job.key];
                     attachmentBusy = nextBusy;
-                    imageWorkers -= 1;
-                    pumpImageQueue();
+                    mediaWorkers -= 1;
+                    pumpMediaQueue();
                 });
         }
     }
 
-    function ensureImageAttachments(list: SignalMessage[]) {
+    function ensureMediaAttachments(list: SignalMessage[]) {
         for (let i = list.length - 1; i >= 0; i--) {
             const msg = list[i];
             for (const att of msg.attachments) {
-                if (!att.is_image) continue;
+                const shouldAutoLoad =
+                    att.is_image ||
+                    att.is_gif ||
+                    (att.is_video && (att.size === null || att.size <= MAX_AUTO_VIDEO_BYTES));
+                if (!shouldAutoLoad) continue;
                 const key = attachmentKey(msg.thread_id, msg.timestamp, att.index);
                 if (key in attachmentPreviews || attachmentQueued.has(key)) continue;
                 attachmentQueued.add(key);
-                imageQueue.push({
+                mediaQueue.push({
                     threadId: msg.thread_id,
                     timestamp: msg.timestamp,
                     index: att.index,
@@ -269,7 +360,7 @@
                 });
             }
         }
-        pumpImageQueue();
+        pumpMediaQueue();
     }
 
     async function scrollToBottom() {
@@ -319,7 +410,9 @@
 
     async function selectThread(threadId: string) {
         selectedThreadId = threadId;
-        imageQueue.length = 0;
+        reactionPickerMsgId = null;
+        customReactionInput = "";
+        mediaQueue.length = 0;
         attachmentQueued.clear();
         actionError = null;
         messagesLoading = true;
@@ -331,7 +424,7 @@
             if (selectedThreadId !== threadId) return;
             messages = loaded;
             hasMoreMessages = loaded.length >= PAGE_SIZE;
-            ensureImageAttachments(loaded);
+            ensureMediaAttachments(loaded);
             await scrollToBottom();
             await signalMarkRead(threadId);
             threads = threads.map((t) =>
@@ -371,7 +464,7 @@
             const seen = new Set(messages.map((m) => m.id));
             const uniqueOlder = older.filter((m) => !seen.has(m.id));
             messages = [...uniqueOlder, ...messages];
-            ensureImageAttachments(uniqueOlder);
+            ensureMediaAttachments(uniqueOlder);
             hasMoreMessages = older.length >= PAGE_SIZE;
         } catch (err) {
             actionError = `${err}`;
@@ -380,14 +473,72 @@
         }
     }
 
-    async function handlePickAttachment() {
+    function appendPendingAttachments(items: PendingAttachment[]) {
+        if (items.length === 0) return;
+        const remaining = MAX_PENDING_ATTACHMENTS - pendingAttachments.length;
+        if (remaining <= 0) {
+            for (const item of items) revokeObjectUrl(item.previewUrl);
+            actionError = `At most ${MAX_PENDING_ATTACHMENTS} attachments can be sent in one message.`;
+            return;
+        }
+        const accepted = items.slice(0, remaining);
+        const rejected = items.slice(remaining);
+        for (const item of rejected) revokeObjectUrl(item.previewUrl);
+        if (rejected.length > 0) {
+            actionError = `Only the first ${MAX_PENDING_ATTACHMENTS} attachments were kept.`;
+        }
+        pendingAttachments = [...pendingAttachments, ...accepted];
+    }
+
+    function removePendingAttachment(id: string) {
+        const target = pendingAttachments.find((att) => att.id === id);
+        if (target) revokeObjectUrl(target.previewUrl);
+        pendingAttachments = pendingAttachments.filter((att) => att.id !== id);
+    }
+
+    function clearPendingAttachments() {
+        for (const att of pendingAttachments) {
+            revokeObjectUrl(att.previewUrl);
+        }
+        pendingAttachments = [];
+    }
+
+    function togglePendingGif(id: string) {
+        pendingAttachments = pendingAttachments.map((att) =>
+            att.id === id ? { ...att, isGif: !att.isGif } : att,
+        );
+    }
+
+    async function handlePickAttachment(asGif = false) {
         if (!selectedThreadId || sending) return;
         actionError = null;
         try {
-            const picked = await openFileDialog({ multiple: false, directory: false });
-            if (!picked || Array.isArray(picked)) return;
-            const fileName = picked.split(/[\\/]/).pop() || "attachment";
-            pendingAttachment = { filePath: picked, fileName };
+            const picked = await openFileDialog({
+                multiple: true,
+                directory: false,
+                filters: asGif
+                    ? [{ name: "GIFs & Videos", extensions: ["gif", "mp4", "webm", "webp", "mov", "m4v"] }]
+                    : undefined,
+            });
+            if (!picked) return;
+            const paths = Array.isArray(picked) ? picked : [picked];
+            if (paths.length === 0) return;
+            const nextItems: PendingAttachment[] = paths.map((filePath) => {
+                const fileName = filePath.split(/[\\/]/).pop() || "attachment";
+                const contentType = guessMimeFromFileName(fileName);
+                const isVideo = contentType.startsWith("video/");
+                const isGif =
+                    asGif || contentType === "image/gif" || (isVideo && /gif/i.test(fileName));
+                return {
+                    id: `att-${++pendingSeq}`,
+                    filePath,
+                    fileName,
+                    contentType: contentType || undefined,
+                    isVideo,
+                    isGif,
+                };
+            });
+            appendPendingAttachments(nextItems);
         } catch (err) {
             actionError = `${err}`;
         }
@@ -396,28 +547,56 @@
     function handleComposerPaste(event: ClipboardEvent) {
         const items = event.clipboardData?.items;
         if (!items) return;
+        const files: File[] = [];
         for (const item of items) {
             if (item.kind === "file") {
                 const file = item.getAsFile();
-                if (!file) continue;
-                event.preventDefault();
-                const reader = new FileReader();
-                reader.onload = () => {
-                    const result = typeof reader.result === "string" ? reader.result : "";
-                    const comma = result.indexOf(",");
-                    if (comma < 0) return;
-                    const b64 = result.slice(comma + 1);
-                    const ext = file.type.split("/")[1] || "png";
-                    pendingAttachment = {
-                        fileName: file.name || `pasted-image.${ext}`,
-                        contentType: file.type || "image/png",
-                        dataBase64: b64,
-                        previewUrl: file.type.startsWith("image/") ? result : undefined,
-                    };
-                };
-                reader.readAsDataURL(file);
-                return;
+                if (file) files.push(file);
             }
+        }
+        if (files.length === 0) return;
+        event.preventDefault();
+        actionError = null;
+
+        for (const file of files) {
+            const seq = ++pendingSeq;
+            const mime = file.type || guessMimeFromFileName(file.name) || "image/png";
+            const ext = mime.split("/")[1]?.split(";")[0] || "png";
+            const isVideo = mime.startsWith("video/");
+            const isImage = mime.startsWith("image/");
+            const defaultName =
+                !file.name || file.name === "image.png"
+                    ? `${isVideo ? "clip" : mime === "image/gif" ? "gif" : "screenshot"}-${seq}.${ext}`
+                    : file.name;
+            const isGif = mime === "image/gif" || (isVideo && /gif/i.test(defaultName));
+            const videoPreviewUrl = isVideo ? trackObjectUrl(URL.createObjectURL(file)) : undefined;
+
+            const reader = new FileReader();
+            reader.onload = () => {
+                const result = typeof reader.result === "string" ? reader.result : "";
+                const comma = result.indexOf(",");
+                if (comma < 0) {
+                    revokeObjectUrl(videoPreviewUrl);
+                    return;
+                }
+                const b64 = result.slice(comma + 1);
+                appendPendingAttachments([
+                    {
+                        id: `att-${seq}`,
+                        fileName: defaultName,
+                        contentType: mime,
+                        dataBase64: b64,
+                        previewUrl: isImage ? result : videoPreviewUrl,
+                        isVideo,
+                        isGif,
+                    },
+                ]);
+            };
+            reader.onerror = () => {
+                revokeObjectUrl(videoPreviewUrl);
+                actionError = `Unable to read pasted file "${defaultName}".`;
+            };
+            reader.readAsDataURL(file);
         }
     }
 
@@ -428,6 +607,11 @@
         attachmentBusy = { ...attachmentBusy, [key]: true };
         try {
             const data = await signalGetAttachment(msg.thread_id, msg.timestamp, att.index);
+            if (att.is_video) {
+                const blobUrl = createBlobUrlFromBase64(data.data_base64, data.content_type);
+                attachmentPreviews = { ...attachmentPreviews, [key]: blobUrl };
+                return;
+            }
             const dataUri = `data:${data.content_type};base64,${data.data_base64}`;
             if (att.is_image) {
                 attachmentPreviews = { ...attachmentPreviews, [key]: dataUri };
@@ -451,6 +635,67 @@
         }
     }
 
+    async function downloadAttachmentFile(msg: SignalMessage, att: SignalAttachment) {
+        const key = attachmentKey(msg.thread_id, msg.timestamp, att.index);
+        if (attachmentBusy[key]) return;
+        actionError = null;
+        attachmentBusy = { ...attachmentBusy, [key]: true };
+        try {
+            const data = await signalGetAttachment(msg.thread_id, msg.timestamp, att.index);
+            const url = createBlobUrlFromBase64(data.data_base64, data.content_type);
+            const link = document.createElement("a");
+            link.href = url;
+            link.download = data.file_name || att.file_name || `signal-media-${msg.timestamp}`;
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            setTimeout(() => revokeObjectUrl(url), 5000);
+        } catch (err) {
+            actionError = `${err}`;
+        } finally {
+            const nextBusy = { ...attachmentBusy };
+            delete nextBusy[key];
+            attachmentBusy = nextBusy;
+        }
+    }
+
+    async function handleToggleReaction(msg: SignalMessage, emoji: string) {
+        const cleanEmoji = emoji.trim();
+        if (!cleanEmoji || reactionBusy[msg.id]) return;
+        const alreadyMine = msg.reactions.some((r) => r.emoji === cleanEmoji && r.reacted_by_me);
+        reactionPickerMsgId = null;
+        customReactionInput = "";
+        actionError = null;
+        reactionBusy = { ...reactionBusy, [msg.id]: true };
+        try {
+            const updated = await signalSendReaction({
+                threadId: msg.thread_id,
+                targetAuthorId: msg.sender_id,
+                targetTimestamp: msg.timestamp,
+                emoji: cleanEmoji,
+                remove: alreadyMine,
+            });
+            messages = messages.map((m) =>
+                m.thread_id === msg.thread_id && m.timestamp === msg.timestamp
+                    ? { ...m, reactions: updated }
+                    : m,
+            );
+        } catch (err) {
+            actionError = `${err}`;
+        } finally {
+            const nextBusy = { ...reactionBusy };
+            delete nextBusy[msg.id];
+            reactionBusy = nextBusy;
+        }
+    }
+
+    function submitCustomReaction(msg: SignalMessage) {
+        const trimmed = customReactionInput.trim();
+        if (!trimmed) return;
+        const firstGrapheme = Array.from(trimmed).slice(0, 8).join("");
+        void handleToggleReaction(msg, firstGrapheme);
+    }
+
     async function handleStartLinking() {
         actionError = null;
         statusError = null;
@@ -469,29 +714,49 @@
     async function handleSend() {
         const threadId = selectedThreadId;
         const body = draft.trim();
-        const att = pendingAttachment;
-        if (!threadId || (!body && !att) || sending) return;
+        const staged = [...pendingAttachments];
+        if (!threadId || (!body && staged.length === 0) || sending) return;
         actionError = null;
         sending = true;
         draft = "";
-        pendingAttachment = null;
+        pendingAttachments = [];
         try {
-            const sent = att
-                ? await signalSendAttachment({
-                      threadId,
-                      body: body || null,
-                      filePath: att.filePath ?? null,
-                      fileName: att.fileName,
-                      contentType: att.contentType ?? null,
-                      dataBase64: att.dataBase64 ?? null,
-                  })
-                : await signalSendMessage(threadId, body);
+            const sent =
+                staged.length > 0
+                    ? await signalSendAttachment({
+                          threadId,
+                          body: body || null,
+                          attachments: staged.map((att) => ({
+                              filePath: att.filePath ?? null,
+                              fileName: att.fileName,
+                              contentType: att.contentType ?? null,
+                              dataBase64: att.dataBase64 ?? null,
+                              isGif: !!att.isGif,
+                          })),
+                      })
+                    : await signalSendMessage(threadId, body);
+            if (staged.length > 0) {
+                const preloaded: Record<string, string> = {};
+                for (let idx = 0; idx < staged.length; idx++) {
+                    const preview = staged[idx]?.previewUrl;
+                    const sentAtt = sent.attachments[idx];
+                    if (preview && sentAtt && (sentAtt.is_image || sentAtt.is_video)) {
+                        preloaded[attachmentKey(sent.thread_id, sent.timestamp, sentAtt.index)] =
+                            preview;
+                    } else if (preview) {
+                        revokeObjectUrl(preview);
+                    }
+                }
+                if (Object.keys(preloaded).length > 0) {
+                    attachmentPreviews = { ...attachmentPreviews, ...preloaded };
+                }
+            }
             if (selectedThreadId === threadId && !messages.some((m) => m.id === sent.id)) {
                 messages = [...messages, sent];
-                ensureImageAttachments([sent]);
+                ensureMediaAttachments([sent]);
                 await scrollToBottom();
             }
-            const preview = sent.body || (sent.attachments[0]?.is_image ? "Photo" : "Attachment");
+            const preview = previewLabelForMessage(sent);
             threads = sortThreads(
                 threads.map((t) =>
                     t.thread_id === threadId
@@ -508,7 +773,7 @@
             );
         } catch (err) {
             draft = body;
-            pendingAttachment = att;
+            pendingAttachments = staged;
             actionError = `${err}`;
         } finally {
             sending = false;
@@ -532,9 +797,14 @@
             await signalUnlink();
             avatarQueue.length = 0;
             avatarInFlight.clear();
-            imageQueue.length = 0;
+            mediaQueue.length = 0;
             attachmentQueued.clear();
             attachmentBusy = {};
+            clearPendingAttachments();
+            revokeAllObjectUrls();
+            draft = "";
+            reactionPickerMsgId = null;
+            customReactionInput = "";
             threads = [];
             messages = [];
             avatars = {};
@@ -589,9 +859,11 @@
                     } else if (payload.status === "unlinked") {
                         avatarQueue.length = 0;
                         avatarInFlight.clear();
-                        imageQueue.length = 0;
+                        mediaQueue.length = 0;
                         attachmentQueued.clear();
                         attachmentBusy = {};
+                        clearPendingAttachments();
+                        revokeAllObjectUrls();
                         threads = [];
                         messages = [];
                         selectedThreadId = null;
@@ -633,13 +905,23 @@
                 }),
             );
             unlisteners.push(
+                await onSignalReactionUpdated((payload) => {
+                    if (selectedThreadId !== payload.thread_id) return;
+                    messages = messages.map((m) =>
+                        m.timestamp === payload.target_timestamp
+                            ? { ...m, reactions: payload.reactions }
+                            : m,
+                    );
+                }),
+            );
+            unlisteners.push(
                 await onSignalMessageReceived((payload) => {
                     const { thread_id, message } = payload;
                     const isOpen = selectedThreadId === thread_id;
                     const isVisibleOpen = active && isOpen;
                     if (isOpen && !messages.some((m) => m.id === message.id)) {
                         messages = [...messages, message];
-                        ensureImageAttachments([message]);
+                        ensureMediaAttachments([message]);
                         if (active) void scrollToBottom();
                         if (!message.is_outgoing && isVisibleOpen) {
                             void signalMarkRead(thread_id);
@@ -651,9 +933,7 @@
                         void refreshThreads();
                         return;
                     }
-                    const preview =
-                        message.body ||
-                        (message.attachments[0]?.is_image ? "Photo" : "Attachment");
+                    const preview = previewLabelForMessage(message);
                     threads = sortThreads(
                         threads.map((t) => {
                             if (t.thread_id !== thread_id) return t;
@@ -690,7 +970,8 @@
 
     onDestroy(() => {
         avatarQueue.length = 0;
-        imageQueue.length = 0;
+        mediaQueue.length = 0;
+        revokeAllObjectUrls();
         for (const unlisten of unlisteners) {
             unlisten();
         }
@@ -958,98 +1239,288 @@
                         {:else}
                             {#each messages as msg (msg.id)}
                                 <div class="msg-row" class:outgoing={msg.is_outgoing}>
-                                    <div class="msg-bubble">
-                                        {#if !msg.is_outgoing && (selectedThread.is_group || msg.sender_name !== selectedThread.title)}
-                                            <div class="msg-sender">{msg.sender_name}</div>
-                                        {/if}
+                                    <div class="msg-col">
+                                        <div class="msg-line">
+                                            {#if msg.is_outgoing}
+                                                <button
+                                                    class="react-trigger"
+                                                    class:open={reactionPickerMsgId === msg.id}
+                                                    type="button"
+                                                    title="Add reaction"
+                                                    aria-label="Add reaction"
+                                                    disabled={!!reactionBusy[msg.id]}
+                                                    onclick={() => {
+                                                        reactionPickerMsgId =
+                                                            reactionPickerMsgId === msg.id ? null : msg.id;
+                                                        customReactionInput = "";
+                                                    }}
+                                                >
+                                                    ☺
+                                                </button>
+                                            {/if}
+                                            <div class="msg-bubble">
+                                                {#if !msg.is_outgoing && (selectedThread.is_group || msg.sender_name !== selectedThread.title)}
+                                                    <div class="msg-sender">{msg.sender_name}</div>
+                                                {/if}
 
-                                        {#if msg.attachments.length > 0}
-                                            <div class="msg-attachments">
-                                                {#each msg.attachments as att (att.index)}
-                                                    {@const previewKey = attachmentKey(msg.thread_id, msg.timestamp, att.index)}
-                                                    {@const previewUri = attachmentPreviews[previewKey]}
-                                                    {@const isBusy = !!attachmentBusy[previewKey]}
-                                                    {#if att.is_image && previewUri}
-                                                        <button
-                                                            class="image-preview-btn"
-                                                            type="button"
-                                                            onclick={() => (lightboxUrl = previewUri)}
-                                                        >
-                                                            <img
-                                                                class="msg-image"
-                                                                src={previewUri}
-                                                                alt={att.file_name || "Signal image attachment"}
-                                                            />
-                                                        </button>
-                                                    {:else}
-                                                        <button
-                                                            class="file-card"
-                                                            type="button"
-                                                            disabled={isBusy}
-                                                            onclick={() => openOrDownloadAttachment(msg, att)}
-                                                        >
-                                                            <span class="file-icon">{att.is_image ? "🖼" : "📎"}</span>
-                                                            <span class="file-meta">
-                                                                <span class="file-name">{att.file_name || att.content_type}</span>
-                                                                <span class="file-size">
-                                                                    {#if isBusy}
-                                                                        Loading…
-                                                                    {:else if att.size}
-                                                                        {formatSize(att.size)}
+                                                {#if msg.attachments.length > 0}
+                                                    <div class="msg-attachments">
+                                                        {#each msg.attachments as att (att.index)}
+                                                            {@const previewKey = attachmentKey(msg.thread_id, msg.timestamp, att.index)}
+                                                            {@const previewUri = attachmentPreviews[previewKey]}
+                                                            {@const isBusy = !!attachmentBusy[previewKey]}
+                                                            {#if att.is_video && previewUri}
+                                                                {#if att.is_gif}
+                                                                    <button
+                                                                        class="image-preview-btn media-frame"
+                                                                        type="button"
+                                                                        onclick={() =>
+                                                                            (lightbox = {
+                                                                                url: previewUri,
+                                                                                isVideo: true,
+                                                                                isGif: true,
+                                                                            })}
+                                                                    >
+                                                                        <video
+                                                                            class="msg-video"
+                                                                            src={previewUri}
+                                                                            autoplay
+                                                                            loop
+                                                                            muted
+                                                                            playsinline
+                                                                        ></video>
+                                                                        <span class="media-badge">GIF</span>
+                                                                    </button>
+                                                                {:else}
+                                                                    <div class="video-wrap">
+                                                                        <!-- svelte-ignore a11y_media_has_caption -->
+                                                                        <video
+                                                                            class="msg-video"
+                                                                            src={previewUri}
+                                                                            controls
+                                                                            playsinline
+                                                                            preload="metadata"
+                                                                        ></video>
+                                                                        <button
+                                                                            class="ghost-btn small video-dl-btn"
+                                                                            type="button"
+                                                                            title="Download video"
+                                                                            onclick={() => downloadAttachmentFile(msg, att)}
+                                                                        >
+                                                                            ↓
+                                                                        </button>
+                                                                    </div>
+                                                                {/if}
+                                                            {:else if att.is_image && previewUri}
+                                                                <button
+                                                                    class="image-preview-btn media-frame"
+                                                                    type="button"
+                                                                    onclick={() =>
+                                                                        (lightbox = {
+                                                                            url: previewUri,
+                                                                            isVideo: false,
+                                                                            isGif: att.is_gif,
+                                                                        })}
+                                                                >
+                                                                    <img
+                                                                        class="msg-image"
+                                                                        src={previewUri}
+                                                                        alt={att.file_name || "Signal image attachment"}
+                                                                    />
+                                                                    {#if att.is_gif}
+                                                                        <span class="media-badge">GIF</span>
                                                                     {/if}
-                                                                </span>
-                                                            </span>
-                                                            <span class="file-dl">{isBusy ? "…" : "↓"}</span>
-                                                        </button>
+                                                                </button>
+                                                            {:else}
+                                                                <button
+                                                                    class="file-card"
+                                                                    type="button"
+                                                                    disabled={isBusy}
+                                                                    onclick={() => openOrDownloadAttachment(msg, att)}
+                                                                >
+                                                                    <span class="file-icon">
+                                                                        {att.is_gif || att.is_video
+                                                                            ? "🎞"
+                                                                            : att.is_image
+                                                                              ? "🖼"
+                                                                              : "📎"}
+                                                                    </span>
+                                                                    <span class="file-meta">
+                                                                        <span class="file-name">
+                                                                            {att.file_name ||
+                                                                                (att.is_gif ? "GIF" : att.content_type)}
+                                                                        </span>
+                                                                        <span class="file-size">
+                                                                            {#if isBusy}
+                                                                                Loading…
+                                                                            {:else if att.size}
+                                                                                {formatSize(att.size)}
+                                                                            {/if}
+                                                                        </span>
+                                                                    </span>
+                                                                    <span class="file-dl">{isBusy ? "…" : "↓"}</span>
+                                                                </button>
+                                                            {/if}
+                                                        {/each}
+                                                    </div>
+                                                {/if}
+
+                                                {#if msg.body}
+                                                    <div class="msg-body">{msg.body}</div>
+                                                {/if}
+
+                                                <div class="msg-meta">
+                                                    <span class="msg-time">{formatTime(msg.timestamp)}</span>
+                                                    {#if msg.is_outgoing}
+                                                        <span
+                                                            class="msg-receipt"
+                                                            class:read={msg.delivery_status === "read"}
+                                                            title={msg.delivery_status}
+                                                        >
+                                                            {#if msg.delivery_status === "read"}
+                                                                ✓✓
+                                                            {:else if msg.delivery_status === "delivered"}
+                                                                ✓✓
+                                                            {:else}
+                                                                ✓
+                                                            {/if}
+                                                        </span>
                                                     {/if}
+                                                </div>
+                                            </div>
+                                            {#if !msg.is_outgoing}
+                                                <button
+                                                    class="react-trigger"
+                                                    class:open={reactionPickerMsgId === msg.id}
+                                                    type="button"
+                                                    title="Add reaction"
+                                                    aria-label="Add reaction"
+                                                    disabled={!!reactionBusy[msg.id]}
+                                                    onclick={() => {
+                                                        reactionPickerMsgId =
+                                                            reactionPickerMsgId === msg.id ? null : msg.id;
+                                                        customReactionInput = "";
+                                                    }}
+                                                >
+                                                    ☺
+                                                </button>
+                                            {/if}
+                                        </div>
+
+                                        {#if reactionPickerMsgId === msg.id}
+                                            <div class="reaction-picker" role="toolbar" aria-label="Choose reaction">
+                                                {#each QUICK_REACTIONS as emoji (emoji)}
+                                                    {@const activeMine = msg.reactions.some(
+                                                        (r) => r.emoji === emoji && r.reacted_by_me,
+                                                    )}
+                                                    <button
+                                                        class="reaction-opt"
+                                                        class:mine={activeMine}
+                                                        type="button"
+                                                        onclick={() => handleToggleReaction(msg, emoji)}
+                                                    >
+                                                        {emoji}
+                                                    </button>
                                                 {/each}
+                                                <input
+                                                    class="reaction-custom-input"
+                                                    type="text"
+                                                    bind:value={customReactionInput}
+                                                    placeholder="+"
+                                                    title="Type or paste any emoji and press Enter"
+                                                    onkeydown={(e) => {
+                                                        if (e.key === "Enter") {
+                                                            e.preventDefault();
+                                                            submitCustomReaction(msg);
+                                                        } else if (e.key === "Escape") {
+                                                            reactionPickerMsgId = null;
+                                                        }
+                                                    }}
+                                                />
                                             </div>
                                         {/if}
 
-                                        {#if msg.body}
-                                            <div class="msg-body">{msg.body}</div>
+                                        {#if msg.reactions && msg.reactions.length > 0}
+                                            <div class="msg-reactions">
+                                                {#each msg.reactions as reaction (reaction.emoji)}
+                                                    <button
+                                                        class="reaction-pill"
+                                                        class:mine={reaction.reacted_by_me}
+                                                        type="button"
+                                                        title={reaction.senders.join(", ")}
+                                                        disabled={!!reactionBusy[msg.id]}
+                                                        onclick={() => handleToggleReaction(msg, reaction.emoji)}
+                                                    >
+                                                        <span class="reaction-emoji">{reaction.emoji}</span>
+                                                        {#if reaction.count > 1}
+                                                            <span class="reaction-count">{reaction.count}</span>
+                                                        {/if}
+                                                    </button>
+                                                {/each}
+                                            </div>
                                         {/if}
-
-                                        <div class="msg-meta">
-                                            <span class="msg-time">{formatTime(msg.timestamp)}</span>
-                                            {#if msg.is_outgoing}
-                                                <span
-                                                    class="msg-receipt"
-                                                    class:read={msg.delivery_status === "read"}
-                                                    title={msg.delivery_status}
-                                                >
-                                                    {#if msg.delivery_status === "read"}
-                                                        ✓✓
-                                                    {:else if msg.delivery_status === "delivered"}
-                                                        ✓✓
-                                                    {:else}
-                                                        ✓
-                                                    {/if}
-                                                </span>
-                                            {/if}
-                                        </div>
                                     </div>
                                 </div>
                             {/each}
                         {/if}
                     </div>
 
-                    {#if pendingAttachment}
-                        <div class="pending-attachment">
-                            {#if pendingAttachment.previewUrl}
-                                <img class="pending-thumb" src={pendingAttachment.previewUrl} alt="" />
-                            {:else}
-                                <span class="pending-icon">📎</span>
+                    {#if pendingAttachments.length > 0}
+                        <div class="pending-strip">
+                            <div class="pending-list">
+                                {#each pendingAttachments as att (att.id)}
+                                    <div class="pending-chip">
+                                        {#if att.previewUrl && att.isVideo}
+                                            <video
+                                                class="pending-thumb"
+                                                src={att.previewUrl}
+                                                autoplay
+                                                loop
+                                                muted
+                                                playsinline
+                                            ></video>
+                                        {:else if att.previewUrl}
+                                            <img class="pending-thumb" src={att.previewUrl} alt="" />
+                                        {:else}
+                                            <span class="pending-icon">{att.isGif || att.isVideo ? "🎞" : "📎"}</span>
+                                        {/if}
+                                        <span class="pending-name" title={att.fileName}>{att.fileName}</span>
+                                        {#if att.isVideo}
+                                            <button
+                                                class="gif-toggle"
+                                                class:active={att.isGif}
+                                                type="button"
+                                                title={att.isGif
+                                                    ? "Sending as looping GIF (click to send as normal video)"
+                                                    : "Click to send this video as a looping GIF"}
+                                                onclick={() => togglePendingGif(att.id)}
+                                            >
+                                                GIF
+                                            </button>
+                                        {:else if att.isGif}
+                                            <span class="gif-tag">GIF</span>
+                                        {/if}
+                                        <button
+                                            class="ghost-btn small pending-remove"
+                                            type="button"
+                                            title="Remove attachment"
+                                            onclick={() => removePendingAttachment(att.id)}
+                                        >
+                                            ✕
+                                        </button>
+                                    </div>
+                                {/each}
+                            </div>
+                            {#if pendingAttachments.length > 1}
+                                <button
+                                    class="ghost-btn small pending-clear"
+                                    type="button"
+                                    title="Clear all staged attachments"
+                                    onclick={clearPendingAttachments}
+                                >
+                                    Clear ({pendingAttachments.length})
+                                </button>
                             {/if}
-                            <span class="pending-name">{pendingAttachment.fileName}</span>
-                            <button
-                                class="ghost-btn small"
-                                type="button"
-                                title="Remove attachment"
-                                onclick={() => (pendingAttachment = null)}
-                            >
-                                ✕
-                            </button>
                         </div>
                     {/if}
 
@@ -1057,16 +1528,25 @@
                         <button
                             class="ghost-btn attach-btn"
                             type="button"
-                            title="Attach file or photo"
-                            onclick={handlePickAttachment}
+                            title="Attach files, photos, or videos (multi-select supported)"
+                            onclick={() => handlePickAttachment(false)}
                             disabled={sending}
                         >
                             📎
                         </button>
+                        <button
+                            class="ghost-btn gif-btn"
+                            type="button"
+                            title="Send GIF or video-GIF (.gif, .mp4, .webm)"
+                            onclick={() => handlePickAttachment(true)}
+                            disabled={sending}
+                        >
+                            GIF
+                        </button>
                         <textarea
                             rows="1"
                             bind:value={draft}
-                            placeholder="Write a message or paste an image…"
+                            placeholder="Write a message or paste screenshots / GIFs…"
                             onkeydown={onComposerKeydown}
                             onpaste={handleComposerPaste}
                             disabled={sending}
@@ -1075,7 +1555,7 @@
                             class="primary-btn send-btn"
                             type="button"
                             onclick={handleSend}
-                            disabled={sending || (!draft.trim() && !pendingAttachment)}
+                            disabled={sending || (!draft.trim() && pendingAttachments.length === 0)}
                         >
                             {sending ? "Sending…" : "Send"}
                         </button>
@@ -1085,16 +1565,28 @@
         </div>
     {/if}
 
-    {#if lightboxUrl}
+    {#if lightbox}
         <div
             class="lightbox"
             role="dialog"
             aria-modal="true"
             tabindex="-1"
-            onclick={() => (lightboxUrl = null)}
-            onkeydown={(e) => e.key === "Escape" && (lightboxUrl = null)}
+            onclick={() => (lightbox = null)}
+            onkeydown={(e) => e.key === "Escape" && (lightbox = null)}
         >
-            <img src={lightboxUrl} alt="Attachment preview" />
+            {#if lightbox.isVideo}
+                <!-- svelte-ignore a11y_media_has_caption -->
+                <video
+                    src={lightbox.url}
+                    autoplay
+                    loop={lightbox.isGif}
+                    controls
+                    playsinline
+                    onclick={(e) => e.stopPropagation()}
+                ></video>
+            {:else}
+                <img src={lightbox.url} alt="Attachment preview" />
+            {/if}
         </div>
     {/if}
 </div>
@@ -1614,8 +2106,27 @@
         justify-content: flex-end;
     }
 
+    .msg-col {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        max-width: min(580px, 84%);
+        gap: 4px;
+    }
+
+    .msg-row.outgoing .msg-col {
+        align-items: flex-end;
+    }
+
+    .msg-line {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        max-width: 100%;
+    }
+
     .msg-bubble {
-        max-width: min(560px, 78%);
+        max-width: 100%;
         padding: 8px 12px;
         border-radius: 12px;
         background: var(--card);
@@ -1628,6 +2139,123 @@
     .msg-row.outgoing .msg-bubble {
         background: color-mix(in srgb, var(--accent) 22%, var(--card));
         border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+    }
+
+    .react-trigger {
+        flex: none;
+        width: 26px;
+        height: 26px;
+        padding: 0;
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        background: var(--panel);
+        color: var(--muted);
+        font-size: 14px;
+        line-height: 1;
+        cursor: pointer;
+        opacity: 0;
+        transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+    }
+
+    .msg-row:hover .react-trigger,
+    .msg-row:focus-within .react-trigger,
+    .react-trigger.open {
+        opacity: 1;
+    }
+
+    .react-trigger:hover,
+    .react-trigger.open {
+        background: var(--hover);
+        color: var(--text);
+        border-color: var(--border2);
+    }
+
+    .reaction-picker {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 3px;
+        padding: 4px 6px;
+        border-radius: 999px;
+        background: var(--panel);
+        border: 1px solid var(--border2);
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+    }
+
+    .reaction-opt {
+        width: 28px;
+        height: 28px;
+        padding: 0;
+        border: 1px solid transparent;
+        border-radius: 999px;
+        background: transparent;
+        font-size: 16px;
+        line-height: 1;
+        cursor: pointer;
+        display: grid;
+        place-items: center;
+    }
+
+    .reaction-opt:hover {
+        background: var(--hover);
+    }
+
+    .reaction-opt.mine {
+        background: color-mix(in srgb, var(--accent) 24%, transparent);
+        border-color: color-mix(in srgb, var(--accent) 60%, var(--border));
+    }
+
+    .reaction-custom-input {
+        width: 34px;
+        height: 26px;
+        padding: 0 4px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: var(--input);
+        color: var(--text);
+        text-align: center;
+        font-size: 13px;
+    }
+
+    .msg-reactions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        padding: 0 2px;
+    }
+
+    .reaction-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 2px 7px;
+        border-radius: 999px;
+        border: 1px solid var(--border2);
+        background: var(--panel);
+        color: var(--text);
+        font: inherit;
+        font-size: 12px;
+        line-height: 1.2;
+        cursor: pointer;
+    }
+
+    .reaction-pill:hover {
+        background: var(--hover);
+    }
+
+    .reaction-pill.mine {
+        background: color-mix(in srgb, var(--accent) 22%, var(--panel));
+        border-color: color-mix(in srgb, var(--accent) 65%, var(--border));
+    }
+
+    .reaction-emoji {
+        font-size: 13px;
+    }
+
+    .reaction-count {
+        font-size: 11px;
+        color: var(--muted);
+        font-weight: 600;
     }
 
     .msg-sender {
@@ -1652,12 +2280,45 @@
         align-self: flex-start;
     }
 
-    .msg-image {
+    .media-frame {
+        position: relative;
+        display: inline-block;
+    }
+
+    .media-badge {
+        position: absolute;
+        left: 6px;
+        bottom: 6px;
+        padding: 1px 5px;
+        border-radius: 4px;
+        background: rgba(0, 0, 0, 0.72);
+        color: #ffffff;
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        pointer-events: none;
+    }
+
+    .msg-image,
+    .msg-video {
         display: block;
         max-width: 280px;
         max-height: 260px;
         border-radius: 8px;
         object-fit: cover;
+        background: #000000;
+    }
+
+    .video-wrap {
+        position: relative;
+        display: inline-flex;
+        align-items: flex-start;
+        gap: 6px;
+    }
+
+    .video-dl-btn {
+        align-self: flex-start;
+        flex: none;
     }
 
     .file-card {
@@ -1733,14 +2394,35 @@
         color: #4f9cff;
     }
 
-    .pending-attachment {
-        padding: 6px 14px;
+    .pending-strip {
+        padding: 7px 14px;
         border-top: 1px solid var(--border);
         background: var(--card);
         display: flex;
-        align-items: center;
+        align-items: flex-start;
         gap: 8px;
         font-size: 12px;
+        max-height: 128px;
+        overflow-y: auto;
+    }
+
+    .pending-list {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+    }
+
+    .pending-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        max-width: 240px;
+        padding: 4px 6px;
+        border: 1px solid var(--border2);
+        border-radius: 8px;
+        background: var(--panel);
     }
 
     .pending-thumb {
@@ -1748,13 +2430,51 @@
         height: 34px;
         border-radius: 6px;
         object-fit: cover;
+        flex: none;
+        background: #000000;
+    }
+
+    .pending-icon {
+        width: 26px;
+        text-align: center;
+        flex: none;
     }
 
     .pending-name {
+        min-width: 0;
         flex: 1;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
+    }
+
+    .gif-toggle,
+    .gif-tag {
+        flex: none;
+        padding: 1px 5px;
+        border-radius: 4px;
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.03em;
+    }
+
+    .gif-toggle {
+        border: 1px solid var(--border2);
+        background: transparent;
+        color: var(--muted);
+        cursor: pointer;
+    }
+
+    .gif-toggle.active,
+    .gif-tag {
+        border: 1px solid color-mix(in srgb, var(--accent) 60%, var(--border));
+        background: color-mix(in srgb, var(--accent) 22%, transparent);
+        color: var(--text);
+    }
+
+    .pending-remove,
+    .pending-clear {
+        flex: none;
     }
 
     .composer {
@@ -1769,6 +2489,16 @@
     .attach-btn {
         height: 38px;
         width: 38px;
+        flex: none;
+    }
+
+    .gif-btn {
+        height: 38px;
+        padding: 0 9px;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        flex: none;
     }
 
     .composer textarea {
@@ -1795,7 +2525,8 @@
         cursor: zoom-out;
     }
 
-    .lightbox img {
+    .lightbox img,
+    .lightbox video {
         max-width: 92vw;
         max-height: 92vh;
         border-radius: 10px;

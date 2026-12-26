@@ -32,12 +32,27 @@ export interface SignalReceiptUpdatedEvent {
     read_until: number;
 }
 
+export interface SignalReaction {
+    emoji: string;
+    count: number;
+    reacted_by_me: boolean;
+    senders: string[];
+}
+
+export interface SignalReactionUpdatedEvent {
+    thread_id: string;
+    target_timestamp: number;
+    reactions: SignalReaction[];
+}
+
 export interface SignalAttachment {
     index: number;
     content_type: string;
     file_name: string | null;
     size: number | null;
     is_image: boolean;
+    is_video: boolean;
+    is_gif: boolean;
     width: number | null;
     height: number | null;
 }
@@ -73,6 +88,7 @@ export interface SignalMessage {
     is_outgoing: boolean;
     delivery_status: "sent" | "delivered" | "read" | "received" | string;
     attachments: SignalAttachment[];
+    reactions: SignalReaction[];
 }
 
 export interface SignalMessageReceivedEvent {
@@ -80,13 +96,26 @@ export interface SignalMessageReceivedEvent {
     message: SignalMessage;
 }
 
-export interface SendAttachmentParams {
-    threadId: string;
-    body?: string | null;
+export interface SendAttachmentItem {
     filePath?: string | null;
     fileName?: string | null;
     contentType?: string | null;
     dataBase64?: string | null;
+    isGif?: boolean;
+}
+
+export interface SendAttachmentParams {
+    threadId: string;
+    body?: string | null;
+    attachments: SendAttachmentItem[];
+}
+
+export interface SendReactionParams {
+    threadId: string;
+    targetAuthorId: string;
+    targetTimestamp: number;
+    emoji: string;
+    remove?: boolean;
 }
 
 export function signalGetStatus(): Promise<SignalStatusResponse> {
@@ -122,10 +151,25 @@ export function signalSendAttachment(params: SendAttachmentParams): Promise<Sign
         payload: {
             threadId: params.threadId,
             body: params.body ?? null,
-            filePath: params.filePath ?? null,
-            fileName: params.fileName ?? null,
-            contentType: params.contentType ?? null,
-            dataBase64: params.dataBase64 ?? null,
+            attachments: params.attachments.map((att) => ({
+                filePath: att.filePath ?? null,
+                fileName: att.fileName ?? null,
+                contentType: att.contentType ?? null,
+                dataBase64: att.dataBase64 ?? null,
+                isGif: att.isGif ?? false,
+            })),
+        },
+    });
+}
+
+export function signalSendReaction(params: SendReactionParams): Promise<SignalReaction[]> {
+    return invoke<SignalReaction[]>("signal_send_reaction", {
+        payload: {
+            threadId: params.threadId,
+            targetAuthorId: params.targetAuthorId,
+            targetTimestamp: params.targetTimestamp,
+            emoji: params.emoji,
+            remove: params.remove ?? false,
         },
     });
 }
@@ -192,6 +236,14 @@ export function onSignalReceiptUpdated(
     handler: (payload: SignalReceiptUpdatedEvent) => void,
 ): Promise<UnlistenFn> {
     return listen<SignalReceiptUpdatedEvent>("signal_receipt_updated", (event) =>
+        handler(event.payload),
+    );
+}
+
+export function onSignalReactionUpdated(
+    handler: (payload: SignalReactionUpdatedEvent) => void,
+): Promise<UnlistenFn> {
+    return listen<SignalReactionUpdatedEvent>("signal_reaction_updated", (event) =>
         handler(event.payload),
     );
 }

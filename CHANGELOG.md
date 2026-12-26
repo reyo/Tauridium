@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.2.4] - 2026-12-26
+
+### Added
+
+- Native Signal Messenger multi-attachment, GIF/video-GIF, and message reaction support:
+  - Stage multiple consecutive clipboard pastes (`Ctrl+V`) and multi-selected files (`📎` / `GIF`, up to 32 items) in a wrapping preview strip with per-item removal, without overwriting earlier attachments, and upload them together in one Signal message via `presage::Manager::upload_attachments`.
+  - Receive and send both animated `image/gif` and modern video-GIFs (`video/mp4`, `video/webm`) using Signal's `AttachmentPointer::Flags::GIF` flag (including Link-and-Sync backup flags), with inline looping muted playback, video player controls for normal videos, a per-clip `GIF` toggle on staged videos, and lightbox playback.
+  - Display and send Signal message reactions (quick emoji bar, custom emoji input, click-to-toggle pills with reactor tooltips, live `signal_reaction_updated` updates, and Link-and-Sync backup reaction import).
+
+### Fixed
+
+- Windows titlebar and menu bar theme synchronization when switching between Dark, Light, OLED, and System modes:
+  - Query live Windows `AppsUseLightTheme` registry state, refresh `uxtheme.dll` immersive menu themes (`SetPreferredAppMode`, `AllowDarkModeForWindow`, `FlushMenuThemes`), apply `DWMWA_USE_IMMERSIVE_DARK_MODE` before caption/text colors, force an immediate DWM non-client frame repaint (`SWP_FRAMECHANGED`, `RedrawWindow`, `WM_NCACTIVATE` bounce, `DwmFlush`), handle `WM_SETTINGCHANGE`/`WM_THEMECHANGED`, and synchronize root `color-scheme` in the titlebar WebView.
+
 ## [1.2.3] - 2026-12-25
 
 ### Fixed

@@ -4,11 +4,19 @@ use std::{
     cell::Cell,
     mem::size_of,
     ptr::{self, NonNull},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        LazyLock,
+    },
 };
 use tauri::{AppHandle, Emitter, EventTarget, Manager};
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{ERROR_SUCCESS, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{Dwm::*, Gdi::*},
+    System::{
+        LibraryLoader::{GetProcAddress, LoadLibraryA},
+        Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
+    },
     UI::{
         Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
         Controls::{
@@ -22,6 +30,83 @@ use windows_sys::Win32::{
 };
 
 const SUBCLASS: usize = 0x54415552;
+const UXTHEME_REFRESH_IMMERSIVE_COLOR_POLICY_STATE: usize = 104;
+const UXTHEME_ALLOW_DARK_MODE_FOR_WINDOW: usize = 133;
+const UXTHEME_SET_PREFERRED_APP_MODE: usize = 135;
+const UXTHEME_FLUSH_MENU_THEMES: usize = 136;
+const PREFERRED_APP_MODE_DEFAULT: i32 = 0;
+const PREFERRED_APP_MODE_FORCE_DARK: i32 = 2;
+const PREFERRED_APP_MODE_FORCE_LIGHT: i32 = 3;
+
+static CLASSIC_THEME: AtomicU64 = AtomicU64::new(u64::MAX);
+static UXTHEME_MODULE: LazyLock<usize> = LazyLock::new(|| {
+    // SAFETY: static NUL-terminated ASCII DLL name; module remains loaded for process lifetime.
+    unsafe { LoadLibraryA(b"uxtheme.dll\0".as_ptr()) as usize }
+});
+
+pub(super) fn system_is_dark() -> Option<bool> {
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
+        .encode_utf16()
+        .collect();
+    let value: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+    let mut data: u32 = 0;
+    let mut data_size = size_of::<u32>() as u32;
+    // SAFETY: valid UTF-16 NUL-terminated registry paths and properly sized u32 output buffer.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            ptr::null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut data_size,
+        )
+    };
+    (status == ERROR_SUCCESS).then_some(data == 0)
+}
+
+unsafe fn apply_menu_theme(hwnd: HWND, mode: i32, is_dark: bool) {
+    let module = *UXTHEME_MODULE as HMODULE;
+    if module.is_null() {
+        return;
+    }
+    type SetPreferredAppModeFn = unsafe extern "system" fn(i32) -> i32;
+    type AllowDarkModeForWindowFn = unsafe extern "system" fn(HWND, i32) -> i32;
+    type VoidFn = unsafe extern "system" fn();
+
+    // SAFETY: uxtheme.dll ordinals 104, 133, 135, 136 are standard Windows 10 1903+/11
+    // immersive menu theme entrypoints; null/missing symbols are ignored cleanly.
+    unsafe {
+        if let Some(proc) = GetProcAddress(module, UXTHEME_SET_PREFERRED_APP_MODE as *const u8) {
+            let func = std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                SetPreferredAppModeFn,
+            >(proc);
+            func(mode);
+        }
+        if let Some(proc) = GetProcAddress(module, UXTHEME_ALLOW_DARK_MODE_FOR_WINDOW as *const u8)
+        {
+            let func = std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                AllowDarkModeForWindowFn,
+            >(proc);
+            func(hwnd, i32::from(is_dark));
+        }
+        if let Some(proc) = GetProcAddress(
+            module,
+            UXTHEME_REFRESH_IMMERSIVE_COLOR_POLICY_STATE as *const u8,
+        ) {
+            let func = std::mem::transmute::<unsafe extern "system" fn() -> isize, VoidFn>(proc);
+            func();
+        }
+        if let Some(proc) = GetProcAddress(module, UXTHEME_FLUSH_MENU_THEMES as *const u8) {
+            let func = std::mem::transmute::<unsafe extern "system" fn() -> isize, VoidFn>(proc);
+            func();
+        }
+    }
+}
+
 struct PaintState;
 impl PaintState {
     fn new() -> Result<Self, String> {
@@ -49,6 +134,7 @@ struct Frame {
     app: Option<AppHandle>,
     height: Cell<i32>,
     background: Cell<u32>,
+    applied_theme: Cell<Option<(u32, u32, u32)>>,
     previous_caption: Option<u32>,
     previous_text: Option<u32>,
     previous_dark: Option<u32>,
@@ -120,6 +206,7 @@ unsafe fn install_frame(hwnd: HWND, app: Option<AppHandle>) -> Result<(), String
         app,
         height: Cell::new((HEIGHT * f64::from(dpi) / 96.0).ceil() as i32),
         background: Cell::new(unsafe { GetSysColor(COLOR_WINDOW) }),
+        applied_theme: Cell::new(None),
         previous_caption: unsafe { attribute(hwnd, DWMWA_CAPTION_COLOR as u32) },
         previous_text: unsafe { attribute(hwnd, DWMWA_TEXT_COLOR as u32) },
         previous_dark: unsafe { attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32) },
@@ -315,6 +402,11 @@ pub(super) fn colors(app: &AppHandle) -> Result<(), String> {
     let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as HWND;
     let Snapshot { theme, .. } = super::snapshot(app);
     let mut dark = u32::from(theme != "light");
+    let mut menu_mode = if dark != 0 {
+        PREFERRED_APP_MODE_FORCE_DARK
+    } else {
+        PREFERRED_APP_MODE_FORCE_LIGHT
+    };
     let (mut background, mut foreground) = match theme.as_str() {
         "light" => (0x00f8f4f3u32, 0x0030201cu32),
         "oled" => (0u32, 0x00f5f5f5u32),
@@ -334,18 +426,31 @@ pub(super) fn colors(app: &AppHandle) -> Result<(), String> {
         && contrast.dwFlags & HCF_HIGHCONTRASTON != 0
     {
         dark = 0;
+        menu_mode = PREFERRED_APP_MODE_DEFAULT;
         background = unsafe { GetSysColor(COLOR_WINDOW) };
         foreground = unsafe { GetSysColor(COLOR_WINDOWTEXT) };
     }
-    // SAFETY: owned HWND; only documented color attributes and a GDI repaint.
+    // SAFETY: owned HWND; only documented color attributes, uxtheme menu flush, and frame redraw.
     unsafe {
-        if let Some(data) = frame(hwnd) {
+        let next_key = (background, foreground, dark);
+        let theme_changed = if let Some(data) = frame(hwnd) {
             data.as_ref().background.set(background);
+            data.as_ref().applied_theme.replace(Some(next_key)) != Some(next_key)
+        } else {
+            let packed = (u64::from(dark) << 48)
+                | (u64::from(background & 0x00ff_ffff) << 24)
+                | u64::from(foreground & 0x00ff_ffff);
+            CLASSIC_THEME.swap(packed, Ordering::AcqRel) != packed
+        };
+
+        if theme_changed {
+            apply_menu_theme(hwnd, menu_mode, dark != 0);
         }
+
         for (name, color) in [
+            (DWMWA_USE_IMMERSIVE_DARK_MODE, dark),
             (DWMWA_CAPTION_COLOR, background),
             (DWMWA_TEXT_COLOR, foreground),
-            (DWMWA_USE_IMMERSIVE_DARK_MODE, dark),
         ] {
             let result = DwmSetWindowAttribute(hwnd, name as u32, (&color as *const u32).cast(), 4);
             // These color attributes require Windows 11. Earlier Windows keeps
@@ -354,7 +459,32 @@ pub(super) fn colors(app: &AppHandle) -> Result<(), String> {
                 return Err(format!("Unable to apply title-bar colors ({result:#x})"));
             }
         }
-        InvalidateRect(hwnd, ptr::null(), 0);
+
+        if theme_changed {
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            RedrawWindow(
+                hwnd,
+                ptr::null(),
+                ptr::null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW | RDW_ALLCHILDREN,
+            );
+            if IsWindowVisible(hwnd) != 0 {
+                let active = GetForegroundWindow() == hwnd;
+                DefWindowProcW(hwnd, WM_NCACTIVATE, usize::from(!active), 0);
+                DefWindowProcW(hwnd, WM_NCACTIVATE, usize::from(active), 0);
+            }
+            let _ = DwmFlush();
+        } else {
+            InvalidateRect(hwnd, ptr::null(), 0);
+        }
     }
     Ok(())
 }
@@ -471,6 +601,21 @@ unsafe extern "system" fn procedure(
             drop(unsafe { Box::from_raw(reference as *mut Frame) });
         }
         return result;
+    }
+    if matches!(
+        message,
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED
+    ) && reference != 0
+    {
+        let app = unsafe { &*(reference as *const Frame) }.app.clone();
+        let out = unsafe { DefSubclassProc(hwnd, message, wp, lp) };
+        if let Some(app) = app {
+            if let Some(data) = unsafe { frame(hwnd) } {
+                unsafe { data.as_ref() }.applied_theme.set(None);
+            }
+            super::refresh(&app);
+        }
+        return out;
     }
     if message == WM_NCCALCSIZE
         && lp != 0

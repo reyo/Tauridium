@@ -38,6 +38,7 @@ pub(crate) struct SignalMeta {
     pub read_watermarks: HashMap<String, u64>,
     pub outgoing_delivered: HashMap<String, u64>,
     pub outgoing_read: HashMap<String, u64>,
+    pub reactions: HashMap<String, HashMap<u64, HashMap<String, String>>>,
 }
 
 impl SignalMeta {
@@ -101,6 +102,45 @@ impl SignalMeta {
         } else {
             delivered_changed
         }
+    }
+
+    pub(crate) fn apply_reaction(
+        &mut self,
+        thread_id: &str,
+        target_timestamp: u64,
+        author_id: &str,
+        emoji: &str,
+        remove: bool,
+    ) -> bool {
+        let trimmed = emoji.trim();
+        if remove || trimmed.is_empty() {
+            let Some(by_msg) = self.reactions.get_mut(thread_id) else {
+                return false;
+            };
+            let Some(by_author) = by_msg.get_mut(&target_timestamp) else {
+                return false;
+            };
+            let removed = by_author.remove(author_id).is_some();
+            if by_author.is_empty() {
+                by_msg.remove(&target_timestamp);
+            }
+            if by_msg.is_empty() {
+                self.reactions.remove(thread_id);
+            }
+            return removed;
+        }
+
+        let by_author = self
+            .reactions
+            .entry(thread_id.to_owned())
+            .or_default()
+            .entry(target_timestamp)
+            .or_default();
+        if by_author.get(author_id).map(String::as_str) == Some(trimmed) {
+            return false;
+        }
+        by_author.insert(author_id.to_owned(), trimmed.to_owned());
+        true
     }
 }
 
