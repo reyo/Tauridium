@@ -44,6 +44,7 @@
 
     const PAGE_SIZE = 50;
     const MAX_AVATAR_CONCURRENCY = 3;
+    const MAX_IMAGE_CONCURRENCY = 2;
     const AVATAR_PALETTE = [
         "#3a76f0",
         "#635bff",
@@ -89,7 +90,10 @@
     let avatarWorkers = 0;
 
     let attachmentPreviews = $state<Record<string, string>>({});
-    const attachmentLoading = new Set<string>();
+    let attachmentBusy = $state<Record<string, boolean>>({});
+    const attachmentQueued = new Set<string>();
+    const imageQueue: { threadId: string; timestamp: number; index: number; key: string }[] = [];
+    let imageWorkers = 0;
     let lightboxUrl = $state<string | null>(null);
 
     let messageListEl = $state<HTMLDivElement | null>(null);
@@ -226,24 +230,46 @@
         pumpAvatarQueue();
     }
 
+    function pumpImageQueue() {
+        while (imageWorkers < MAX_IMAGE_CONCURRENCY && imageQueue.length > 0) {
+            const job = imageQueue.shift();
+            if (!job || job.key in attachmentPreviews) continue;
+            imageWorkers += 1;
+            attachmentBusy = { ...attachmentBusy, [job.key]: true };
+            void signalGetAttachment(job.threadId, job.timestamp, job.index)
+                .then((data) => {
+                    const uri = `data:${data.content_type};base64,${data.data_base64}`;
+                    attachmentPreviews = { ...attachmentPreviews, [job.key]: uri };
+                })
+                .catch(() => {})
+                .finally(() => {
+                    attachmentQueued.delete(job.key);
+                    const nextBusy = { ...attachmentBusy };
+                    delete nextBusy[job.key];
+                    attachmentBusy = nextBusy;
+                    imageWorkers -= 1;
+                    pumpImageQueue();
+                });
+        }
+    }
+
     function ensureImageAttachments(list: SignalMessage[]) {
-        for (const msg of list) {
+        for (let i = list.length - 1; i >= 0; i--) {
+            const msg = list[i];
             for (const att of msg.attachments) {
                 if (!att.is_image) continue;
                 const key = attachmentKey(msg.thread_id, msg.timestamp, att.index);
-                if (key in attachmentPreviews || attachmentLoading.has(key)) continue;
-                attachmentLoading.add(key);
-                void signalGetAttachment(msg.thread_id, msg.timestamp, att.index)
-                    .then((data) => {
-                        const uri = `data:${data.content_type};base64,${data.data_base64}`;
-                        attachmentPreviews = { ...attachmentPreviews, [key]: uri };
-                    })
-                    .catch(() => {})
-                    .finally(() => {
-                        attachmentLoading.delete(key);
-                    });
+                if (key in attachmentPreviews || attachmentQueued.has(key)) continue;
+                attachmentQueued.add(key);
+                imageQueue.push({
+                    threadId: msg.thread_id,
+                    timestamp: msg.timestamp,
+                    index: att.index,
+                    key,
+                });
             }
         }
+        pumpImageQueue();
     }
 
     async function scrollToBottom() {
@@ -293,6 +319,8 @@
 
     async function selectThread(threadId: string) {
         selectedThreadId = threadId;
+        imageQueue.length = 0;
+        attachmentQueued.clear();
         actionError = null;
         messagesLoading = true;
         hasMoreMessages = false;
@@ -393,13 +421,19 @@
         }
     }
 
-    async function downloadAttachment(msg: SignalMessage, att: SignalAttachment) {
+    async function openOrDownloadAttachment(msg: SignalMessage, att: SignalAttachment) {
+        const key = attachmentKey(msg.thread_id, msg.timestamp, att.index);
+        if (attachmentBusy[key]) return;
         actionError = null;
+        attachmentBusy = { ...attachmentBusy, [key]: true };
         try {
             const data = await signalGetAttachment(msg.thread_id, msg.timestamp, att.index);
-            const blob = await (
-                await fetch(`data:${data.content_type};base64,${data.data_base64}`)
-            ).blob();
+            const dataUri = `data:${data.content_type};base64,${data.data_base64}`;
+            if (att.is_image) {
+                attachmentPreviews = { ...attachmentPreviews, [key]: dataUri };
+                return;
+            }
+            const blob = await (await fetch(dataUri)).blob();
             const url = URL.createObjectURL(blob);
             const link = document.createElement("a");
             link.href = url;
@@ -410,6 +444,10 @@
             setTimeout(() => URL.revokeObjectURL(url), 5000);
         } catch (err) {
             actionError = `${err}`;
+        } finally {
+            const nextBusy = { ...attachmentBusy };
+            delete nextBusy[key];
+            attachmentBusy = nextBusy;
         }
     }
 
@@ -494,6 +532,9 @@
             await signalUnlink();
             avatarQueue.length = 0;
             avatarInFlight.clear();
+            imageQueue.length = 0;
+            attachmentQueued.clear();
+            attachmentBusy = {};
             threads = [];
             messages = [];
             avatars = {};
@@ -548,6 +589,9 @@
                     } else if (payload.status === "unlinked") {
                         avatarQueue.length = 0;
                         avatarInFlight.clear();
+                        imageQueue.length = 0;
+                        attachmentQueued.clear();
+                        attachmentBusy = {};
                         threads = [];
                         messages = [];
                         selectedThreadId = null;
@@ -646,6 +690,7 @@
 
     onDestroy(() => {
         avatarQueue.length = 0;
+        imageQueue.length = 0;
         for (const unlisten of unlisteners) {
             unlisten();
         }
@@ -923,6 +968,7 @@
                                                 {#each msg.attachments as att (att.index)}
                                                     {@const previewKey = attachmentKey(msg.thread_id, msg.timestamp, att.index)}
                                                     {@const previewUri = attachmentPreviews[previewKey]}
+                                                    {@const isBusy = !!attachmentBusy[previewKey]}
                                                     {#if att.is_image && previewUri}
                                                         <button
                                                             class="image-preview-btn"
@@ -939,16 +985,21 @@
                                                         <button
                                                             class="file-card"
                                                             type="button"
-                                                            onclick={() => downloadAttachment(msg, att)}
+                                                            disabled={isBusy}
+                                                            onclick={() => openOrDownloadAttachment(msg, att)}
                                                         >
                                                             <span class="file-icon">{att.is_image ? "🖼" : "📎"}</span>
                                                             <span class="file-meta">
                                                                 <span class="file-name">{att.file_name || att.content_type}</span>
-                                                                {#if att.size}
-                                                                    <span class="file-size">{formatSize(att.size)}</span>
-                                                                {/if}
+                                                                <span class="file-size">
+                                                                    {#if isBusy}
+                                                                        Loading…
+                                                                    {:else if att.size}
+                                                                        {formatSize(att.size)}
+                                                                    {/if}
+                                                                </span>
                                                             </span>
-                                                            <span class="file-dl">↓</span>
+                                                            <span class="file-dl">{isBusy ? "…" : "↓"}</span>
                                                         </button>
                                                     {/if}
                                                 {/each}

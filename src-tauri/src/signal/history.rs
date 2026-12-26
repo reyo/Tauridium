@@ -511,12 +511,11 @@ fn import_chat(
     chats.insert(chat_id, thread);
 }
 
-fn parse_backup_attachments(std_msg: &Value) -> (Vec<AttachmentPointer>, Option<String>) {
+fn parse_backup_attachments(std_msg: &Value) -> Vec<AttachmentPointer> {
     let Some(raw_list) = std_msg.get("attachments").and_then(Value::as_array) else {
-        return (Vec::new(), None);
+        return Vec::new();
     };
     let mut pointers = Vec::new();
-    let mut fallback_label: Option<String> = None;
 
     for item in raw_list {
         let Some(ptr) = item.get("pointer") else {
@@ -530,52 +529,56 @@ fn parse_backup_attachments(std_msg: &Value) -> (Vec<AttachmentPointer>, Option<
             .get("fileName")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let client_uuid = json_bytes(item.get("clientUuid")).filter(|u| !u.is_empty());
 
-        if let Some(loc) = ptr.get("locatorInfo") {
-            let cdn_key = loc
-                .get("transitCdnKey")
+        let loc = ptr.get("locatorInfo");
+        let cdn_key = loc
+            .and_then(|l| l.get("transitCdnKey"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let cdn_number = loc.and_then(|l| json_u32(l.get("transitCdnNumber")));
+        let key = loc
+            .and_then(|l| json_bytes(l.get("key")))
+            .filter(|k| k.len() == 64);
+        let digest = loc
+            .and_then(|l| json_bytes(l.get("encryptedDigest")))
+            .filter(|d| !d.is_empty());
+        let size = loc.and_then(|l| json_u32(l.get("size")));
+
+        // Keep transit CDN info whenever cdn_key + cdn_number + 64-byte key are present
+        // (even when the phone stored plaintextHash instead of encryptedDigest).
+        // When transit info has expired, still store attachment metadata so on-demand
+        // AttachmentBackfillRequest can restore it from the primary phone.
+        let (attachment_identifier, cdn_number, key, digest) = match (cdn_key, cdn_number, key) {
+            (Some(cdn_key), Some(cdn_number), Some(key)) => (
+                Some(AttachmentIdentifier::CdnKey(cdn_key.to_owned())),
+                Some(cdn_number),
+                Some(key),
+                digest,
+            ),
+            _ => (None, None, None, None),
+        };
+
+        pointers.push(AttachmentPointer {
+            attachment_identifier,
+            client_uuid,
+            cdn_number,
+            key,
+            digest,
+            size,
+            content_type,
+            file_name,
+            width: json_u32(ptr.get("width")),
+            height: json_u32(ptr.get("height")),
+            caption: ptr
+                .get("caption")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
-            let cdn_number = json_u32(loc.get("transitCdnNumber"));
-            let key = json_bytes(loc.get("key")).filter(|k| !k.is_empty());
-            let digest = json_bytes(loc.get("encryptedDigest")).filter(|d| !d.is_empty());
-
-            if let (Some(cdn_key), Some(cdn_number), Some(key), Some(digest)) =
-                (cdn_key, cdn_number, key, digest)
-            {
-                pointers.push(AttachmentPointer {
-                    attachment_identifier: Some(AttachmentIdentifier::CdnKey(cdn_key.to_owned())),
-                    cdn_number: Some(cdn_number),
-                    key: Some(key),
-                    digest: Some(digest),
-                    size: json_u32(loc.get("size")),
-                    content_type,
-                    file_name,
-                    width: json_u32(ptr.get("width")),
-                    height: json_u32(ptr.get("height")),
-                    ..Default::default()
-                });
-                continue;
-            }
-        }
-
-        if fallback_label.is_none() {
-            fallback_label = Some(
-                if content_type
-                    .as_deref()
-                    .is_some_and(|c| c.starts_with("image/"))
-                {
-                    "[Photo]".to_string()
-                } else if let Some(name) = file_name.filter(|n| !n.trim().is_empty()) {
-                    format!("[Attachment: {name}]")
-                } else {
-                    "[Attachment]".to_string()
-                },
-            );
-        }
+                .map(str::to_owned),
+            ..Default::default()
+        });
     }
 
-    (pointers, fallback_label)
+    pointers
 }
 
 async fn import_chat_item(
@@ -605,14 +608,12 @@ async fn import_chat_item(
         .unwrap_or("")
         .trim()
         .to_string();
-    let (attachments, attachment_fallback) = parse_backup_attachments(std_msg);
+    let attachments = parse_backup_attachments(std_msg);
 
     let final_body = if !body_text.is_empty() {
         Some(body_text)
     } else if !attachments.is_empty() {
         None
-    } else if let Some(label) = attachment_fallback {
-        Some(label)
     } else {
         return false;
     };
@@ -713,4 +714,64 @@ async fn import_chat_item(
     };
 
     store.save_message(thread, content).await.is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_attachments_keep_transit_pointer_without_encrypted_digest_and_expired_metadata() {
+        let key_b64 = base64::engine::general_purpose::STANDARD.encode([0x42u8; 64]);
+        let std_msg = serde_json::json!({
+            "attachments": [
+                {
+                    "pointer": {
+                        "contentType": "image/jpeg",
+                        "fileName": "recent.jpg",
+                        "width": 800,
+                        "height": 600,
+                        "locatorInfo": {
+                            "key": key_b64,
+                            "plaintextHash": "AAAA",
+                            "size": 12345,
+                            "transitCdnKey": "cdn-key-recent",
+                            "transitCdnNumber": 3
+                        }
+                    }
+                },
+                {
+                    "pointer": {
+                        "contentType": "video/mp4",
+                        "fileName": "signal-2026-05-02-143128.mp4",
+                        "locatorInfo": {
+                            "key": key_b64,
+                            "plaintextHash": "BBBB",
+                            "size": 987654
+                        }
+                    }
+                }
+            ]
+        });
+
+        let parsed = parse_backup_attachments(&std_msg);
+        assert_eq!(parsed.len(), 2);
+
+        assert_eq!(
+            parsed[0].attachment_identifier,
+            Some(AttachmentIdentifier::CdnKey("cdn-key-recent".to_string()))
+        );
+        assert_eq!(parsed[0].cdn_number, Some(3));
+        assert_eq!(parsed[0].key.as_deref().map(<[u8]>::len), Some(64));
+        assert_eq!(parsed[0].digest, None);
+        assert_eq!(parsed[0].file_name.as_deref(), Some("recent.jpg"));
+
+        assert_eq!(parsed[1].attachment_identifier, None);
+        assert_eq!(
+            parsed[1].file_name.as_deref(),
+            Some("signal-2026-05-02-143128.mp4")
+        );
+        assert_eq!(parsed[1].content_type.as_deref(), Some("video/mp4"));
+        assert_eq!(parsed[1].size, Some(987654));
+    }
 }

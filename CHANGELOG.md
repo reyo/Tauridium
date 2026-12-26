@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.2.3] - 2026-12-25
+
+### Fixed
+
+- Native Signal Messenger historical attachments (photos, videos, and files):
+  - Preserve all Link-and-Sync backup attachments as real attachment entries instead of collapsing already-downloaded media (which carries `plaintextHash` instead of `encryptedDigest`) or expired media into `[Attachment: ...]` placeholder text.
+  - Support direct transit CDN downloads for recent backup attachments authenticated via HMAC-SHA256.
+  - Implement on-demand `SyncMessage::AttachmentBackfillRequest` / `AttachmentBackfillResponse` so older attachments (> 45 days) are automatically re-uploaded by the primary phone, persisted in SQLite, cached locally, and displayed/downloaded in Tauridium.
+  - Bound concurrent image attachment loading (`2` at a time, newest-first) with visible loading feedback on attachment cards.
+
 ## [1.2.2] - 2026-12-25
 
 ### Fixed

@@ -7,18 +7,22 @@ pub(crate) mod types;
 use crate::services::badges::notify_service_message;
 use crate::AppState;
 use base64::Engine;
-use futures::{future, pin_mut, StreamExt};
+use futures::{future, pin_mut, AsyncReadExt, StreamExt};
 use meta::{
-    load_blocked_thread_ids, refresh_missing_profile_names, stored_profile_name,
-    sync_storage_metadata, SignalMeta,
+    build_push_service, load_blocked_thread_ids, refresh_missing_profile_names,
+    stored_profile_name, sync_storage_metadata, SignalMeta,
 };
+use presage::libsignal_service::attachment_cipher::decrypt_in_place;
 use presage::libsignal_service::configuration::SignalServers;
 use presage::libsignal_service::content::{
     Content, ContentBody, DataMessage, GroupContextV2, ReceiptMessage, SyncMessage,
 };
-use presage::libsignal_service::prelude::ProfileKey;
+use presage::libsignal_service::prelude::{GroupMasterKey, GroupSecretParams, ProfileKey};
 use presage::libsignal_service::proto::sync_message::Content as SyncContent;
-use presage::libsignal_service::proto::{receipt_message, sync_message};
+use presage::libsignal_service::proto::{
+    addressable_message, conversation_identifier, receipt_message, sync_message,
+    AddressableMessage, AttachmentPointer, ConversationIdentifier,
+};
 use presage::libsignal_service::protocol::{Aci, ServiceId};
 use presage::libsignal_service::sender::AttachmentSpec;
 use presage::manager::Registered;
@@ -53,9 +57,11 @@ const DEFAULT_DEVICE_NAME: &str = "Tauridium";
 const MAX_MESSAGES_LIMIT: usize = 200;
 const MAX_ATTACHMENT_BYTES: usize = 100 * 1024 * 1024;
 const MAX_CACHED_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+const BACKFILL_TIMEOUT_SECS: u64 = 45;
 const LINK_CAPABILITIES_QUERY: &str = "backup5,backup4,backup3,backup2,backup";
 
 type ThreadLatest = Option<(String, u64)>;
+type BackfillSender = mpsc::UnboundedSender<sync_message::AttachmentBackfillResponse>;
 
 #[derive(Default)]
 struct SignalInner {
@@ -67,6 +73,7 @@ struct SignalInner {
     meta: SignalMeta,
     blocked: HashSet<String>,
     latest_cache: HashMap<String, ThreadLatest>,
+    backfill_waiters: HashMap<u64, Vec<BackfillSender>>,
     meta_io_lock: Arc<Mutex<()>>,
     generation: u64,
 }
@@ -950,6 +957,18 @@ async fn process_received_content(
                 emit_to_main(app, EVENT_THREADS_UPDATED, &serde_json::json!({}));
                 return;
             }
+            Some(SyncContent::AttachmentBackfillResponse(resp)) => {
+                if let Some(ts) = resp.target_message.as_ref().and_then(|m| m.sent_timestamp) {
+                    let mut guard = inner.lock().unwrap();
+                    if let Some(waiters) = guard.backfill_waiters.get_mut(&ts) {
+                        waiters.retain(|tx| tx.send(resp.clone()).is_ok());
+                        if waiters.is_empty() {
+                            guard.backfill_waiters.remove(&ts);
+                        }
+                    }
+                }
+                return;
+            }
             _ => {}
         }
     }
@@ -1664,6 +1683,238 @@ fn attachment_cache_path(
     Some(dir.join(format!("att_{key}.bin")))
 }
 
+async fn download_attachment_pointer(
+    manager: &SignalManager<SqliteStore, Registered>,
+    pointer: &AttachmentPointer,
+) -> Result<Vec<u8>, String> {
+    if pointer.attachment_identifier.is_none() {
+        return Err("Attachment has no active CDN locator".to_string());
+    }
+    if pointer.digest.is_some() {
+        return manager
+            .get_attachment(pointer)
+            .await
+            .map_err(|error| format!("Unable to download Signal attachment: {error}"));
+    }
+
+    // Recent backup attachments verified via plaintextHash omit encryptedDigest;
+    // download through PushService and authenticate ciphertext with HMAC-SHA256 in decrypt_in_place.
+    let key: [u8; 64] = pointer
+        .key
+        .as_deref()
+        .ok_or_else(|| "Attachment key is missing".to_string())?
+        .try_into()
+        .map_err(|_| "Attachment key has invalid length".to_string())?;
+    let mut push_service = build_push_service(manager)?;
+    let mut download = push_service
+        .get_attachment(pointer)
+        .await
+        .map_err(|error| format!("Unable to download Signal attachment from CDN: {error}"))?;
+    let plaintext_len = pointer.size.and_then(|len| usize::try_from(len).ok());
+    let mut ciphertext = Vec::with_capacity(plaintext_len.unwrap_or(0));
+    download
+        .stream
+        .read_to_end(&mut ciphertext)
+        .await
+        .map_err(|error| format!("Unable to read Signal attachment stream: {error}"))?;
+
+    const DECRYPT_OFFLOAD_THRESHOLD: usize = 100 * 1024;
+    if ciphertext.len() > DECRYPT_OFFLOAD_THRESHOLD {
+        ciphertext = tokio::task::spawn_blocking(move || {
+            decrypt_in_place(key, &mut ciphertext).map(|_| ciphertext)
+        })
+        .await
+        .map_err(|error| format!("Attachment decryption task failed: {error}"))?
+        .map_err(|error| format!("Unable to decrypt Signal attachment: {error}"))?;
+    } else {
+        decrypt_in_place(key, &mut ciphertext)
+            .map_err(|error| format!("Unable to decrypt Signal attachment: {error}"))?;
+    }
+
+    if let Some(len) = plaintext_len {
+        if len < ciphertext.len() {
+            ciphertext.truncate(len);
+        }
+    }
+    Ok(ciphertext)
+}
+
+fn merge_backfilled_attachments(
+    content: &mut Content,
+    backfilled: &[sync_message::attachment_backfill_response::AttachmentData],
+) -> bool {
+    let dm = match &mut content.body {
+        ContentBody::DataMessage(dm) => dm,
+        ContentBody::SynchronizeMessage(SyncMessage {
+            content: Some(SyncContent::Sent(sent)),
+            ..
+        }) => match sent.message.as_mut() {
+            Some(dm) => dm,
+            None => return false,
+        },
+        _ => return false,
+    };
+
+    let mut changed = false;
+    for (idx, item) in backfilled.iter().enumerate() {
+        let Some(sync_message::attachment_backfill_response::attachment_data::Data::Attachment(
+            fresh,
+        )) = &item.data
+        else {
+            continue;
+        };
+        if let Some(slot) = dm.attachments.get_mut(idx) {
+            let mut merged = fresh.clone();
+            if merged.file_name.is_none() {
+                merged.file_name = slot.file_name.clone();
+            }
+            if merged.content_type.is_none() {
+                merged.content_type = slot.content_type.clone();
+            }
+            *slot = merged;
+            changed = true;
+        } else if idx == dm.attachments.len() {
+            dm.attachments.push(fresh.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
+async fn request_attachment_backfill(
+    inner: &Arc<Mutex<SignalInner>>,
+    manager: &mut SignalManager<SqliteStore, Registered>,
+    thread: &Thread,
+    content: &Content,
+    timestamp: u64,
+    attachment_index: usize,
+) -> Result<AttachmentPointer, String> {
+    let own_aci: ServiceId = manager.registration_data().service_ids.aci().into();
+    let target_message = AddressableMessage {
+        author: Some(addressable_message::Author::AuthorServiceIdBinary(
+            content.metadata.sender.service_id_binary(),
+        )),
+        sent_timestamp: Some(timestamp),
+    };
+    let target_conversation = match thread {
+        Thread::Contact(sid) => ConversationIdentifier {
+            identifier: Some(conversation_identifier::Identifier::ThreadServiceIdBinary(
+                sid.service_id_binary(),
+            )),
+        },
+        Thread::Group(master_key) => {
+            let group_id =
+                GroupSecretParams::derive_from_master_key(GroupMasterKey::new(*master_key))
+                    .get_group_identifier()
+                    .to_vec();
+            ConversationIdentifier {
+                identifier: Some(conversation_identifier::Identifier::ThreadGroupId(group_id)),
+            }
+        }
+    };
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let should_send_request = {
+        let mut guard = inner.lock().unwrap();
+        let entry = guard.backfill_waiters.entry(timestamp).or_default();
+        let first = entry.is_empty();
+        entry.push(tx);
+        first
+    };
+
+    if should_send_request {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let req_msg = ContentBody::SynchronizeMessage(SyncMessage {
+            content: Some(SyncContent::AttachmentBackfillRequest(
+                sync_message::AttachmentBackfillRequest {
+                    target_message: Some(target_message),
+                    target_conversation: Some(target_conversation),
+                },
+            )),
+            ..Default::default()
+        });
+        if let Err(error) = manager.send_message(own_aci, req_msg, now).await {
+            inner.lock().unwrap().backfill_waiters.remove(&timestamp);
+            return Err(format!(
+                "Unable to request historical attachment from phone: {error}"
+            ));
+        }
+    }
+
+    use sync_message::attachment_backfill_response::{attachment_data, Data as RespData};
+    let mut updated_content = content.clone();
+    let wait_result = tokio::time::timeout(Duration::from_secs(BACKFILL_TIMEOUT_SECS), async {
+        while let Some(resp) = rx.recv().await {
+            match resp.data {
+                Some(RespData::Error(_)) => {
+                    return Err(
+                        "Original attachment is no longer available on your phone".to_string()
+                    );
+                }
+                Some(RespData::Attachments(list)) => {
+                    if merge_backfilled_attachments(&mut updated_content, &list.attachments) {
+                        let _ = manager
+                            .store()
+                            .save_message(thread, updated_content.clone())
+                            .await;
+                    }
+                    match list
+                        .attachments
+                        .get(attachment_index)
+                        .and_then(|a| a.data.as_ref())
+                    {
+                        Some(attachment_data::Data::Attachment(fresh)) => {
+                            return Ok(fresh.clone());
+                        }
+                        Some(attachment_data::Data::Status(status))
+                            if *status == attachment_data::Status::TerminalError as i32 =>
+                        {
+                            return Err(
+                                "Attachment could not be restored from your phone".to_string()
+                            );
+                        }
+                        Some(attachment_data::Data::Status(_)) => {
+                            // Pending upload on primary phone; keep waiting for completion update.
+                            continue;
+                        }
+                        None => {
+                            return Err(
+                                "Phone did not return this attachment in backfill response"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        Err("Signal connection closed while waiting for attachment from phone".to_string())
+    })
+    .await;
+
+    drop(rx);
+    {
+        let mut guard = inner.lock().unwrap();
+        if let Some(waiters) = guard.backfill_waiters.get_mut(&timestamp) {
+            waiters.retain(|sender| !sender.is_closed());
+            if waiters.is_empty() {
+                guard.backfill_waiters.remove(&timestamp);
+            }
+        }
+    }
+
+    match wait_result {
+        Ok(res) => res,
+        Err(_) => Err(
+            "Timed out waiting for phone to upload older attachment — open Signal on your phone and retry"
+                .to_string(),
+        ),
+    }
+}
+
 async fn handle_get_attachment(
     app: AppHandle,
     inner: Arc<Mutex<SignalInner>>,
@@ -1671,7 +1922,7 @@ async fn handle_get_attachment(
     timestamp: u64,
     attachment_index: usize,
 ) -> Result<SignalAttachmentData, String> {
-    let manager = require_manager(&inner)?;
+    let mut manager = require_manager(&inner)?;
     let thread = parse_thread_id(thread_id)?;
     let content = manager
         .store()
@@ -1684,7 +1935,8 @@ async fn handle_get_attachment(
     let pointer = dm
         .attachments
         .get(attachment_index)
-        .ok_or_else(|| "Attachment index out of range".to_string())?;
+        .ok_or_else(|| "Attachment index out of range".to_string())?
+        .clone();
 
     let content_type = pointer
         .content_type
@@ -1693,44 +1945,53 @@ async fn handle_get_attachment(
     let file_name = pointer.file_name.clone();
     let cache_path = attachment_cache_path(&app, thread_id, timestamp, attachment_index);
 
-    let bytes = if let Some(path) = cache_path.clone() {
-        let cached = tokio::task::spawn_blocking(move || std::fs::read(path).ok())
+    if let Some(path) = cache_path.clone() {
+        if let Some(data) = tokio::task::spawn_blocking(move || std::fs::read(path).ok())
             .await
             .ok()
-            .flatten();
-        match cached {
-            Some(data) if !data.is_empty() => data,
-            _ => {
-                let downloaded = manager
-                    .get_attachment(pointer)
-                    .await
-                    .map_err(|error| format!("Unable to download Signal attachment: {error}"))?;
-                if downloaded.len() <= MAX_CACHED_ATTACHMENT_BYTES {
-                    if let Some(save_path) = cache_path {
-                        let to_save = downloaded.clone();
-                        tokio::task::spawn_blocking(move || {
-                            if let Some(parent) = save_path.parent() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
-                            let _ = std::fs::write(&save_path, &to_save);
-                        });
-                    }
-                }
-                downloaded
-            }
+            .flatten()
+            .filter(|d| !d.is_empty())
+        {
+            return Ok(SignalAttachmentData {
+                content_type,
+                file_name,
+                data_base64: base64::engine::general_purpose::STANDARD.encode(&data),
+            });
         }
-    } else {
-        manager
-            .get_attachment(pointer)
-            .await
-            .map_err(|error| format!("Unable to download Signal attachment: {error}"))?
+    }
+
+    let bytes = match download_attachment_pointer(&manager, &pointer).await {
+        Ok(data) => data,
+        Err(_) => {
+            let fresh_pointer = request_attachment_backfill(
+                &inner,
+                &mut manager,
+                &thread,
+                &content,
+                timestamp,
+                attachment_index,
+            )
+            .await?;
+            download_attachment_pointer(&manager, &fresh_pointer).await?
+        }
     };
 
-    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    if bytes.len() <= MAX_CACHED_ATTACHMENT_BYTES {
+        if let Some(save_path) = cache_path {
+            let to_save = bytes.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Some(parent) = save_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&save_path, &to_save);
+            });
+        }
+    }
+
     Ok(SignalAttachmentData {
         content_type,
         file_name,
-        data_base64,
+        data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
     })
 }
 
@@ -1860,6 +2121,7 @@ async fn handle_unlink(app: AppHandle, inner: Arc<Mutex<SignalInner>>) -> Result
         guard.meta = SignalMeta::default();
         guard.blocked.clear();
         guard.latest_cache.clear();
+        guard.backfill_waiters.clear();
         guard.status = SignalConnectionStatus::Unlinked;
         guard.manager.take()
     };
