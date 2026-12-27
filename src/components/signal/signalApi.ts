@@ -52,10 +52,12 @@ export interface SignalMessageDeletedEvent {
     hard_delete: boolean;
 }
 
+export type SignalTextStyle = "bold" | "italic" | "spoiler" | "strikethrough" | "monospace";
+
 export interface SignalBodyRange {
     start: number;
     length: number;
-    style: "bold" | "italic" | "spoiler" | "strikethrough" | "monospace" | string | null;
+    style: SignalTextStyle | string | null;
     mention_id: string | null;
     mention_name: string | null;
 }
@@ -95,6 +97,134 @@ export interface SignalSticker {
     has_data: boolean;
 }
 
+export interface SignalPollOption {
+    index: number;
+    text: string;
+    count: number;
+}
+
+export interface SignalPoll {
+    question: string;
+    allow_multiple: boolean;
+    closed: boolean;
+    options: SignalPollOption[];
+    my_votes: number[];
+    total_voters: number;
+}
+
+export interface SignalPollUpdatedEvent {
+    thread_id: string;
+    target_timestamp: number;
+    poll: SignalPoll;
+}
+
+export interface SignalPinnedMessage {
+    target_author_id: string;
+    target_timestamp: number;
+    preview_text: string;
+    sender_name: string;
+    expires_at: number | null;
+}
+
+export interface SignalPinnedUpdatedEvent {
+    thread_id: string;
+    pinned_messages: SignalPinnedMessage[];
+}
+
+export interface SignalSafetyChangedEvent {
+    thread_id: string;
+    changed: boolean;
+    is_verified: boolean;
+}
+
+export interface SignalSafetyNumber {
+    thread_id: string;
+    display_number: string;
+    qr_svg: string;
+    is_verified: boolean;
+    changed: boolean;
+}
+
+export interface SignalMessageRecipientStatus {
+    recipient_id: string;
+    recipient_name: string;
+    delivered_at: number | null;
+    read_at: number | null;
+}
+
+export interface SignalMessageInfo {
+    thread_id: string;
+    timestamp: number;
+    sender_name: string;
+    is_outgoing: boolean;
+    delivery_status: string;
+    body_length: number;
+    attachment_count: number;
+    recipients: SignalMessageRecipientStatus[];
+}
+
+export interface SignalThreadMediaItem {
+    kind: "media" | "files" | "links" | string;
+    timestamp: number;
+    sender_name: string;
+    attachment_index: number | null;
+    content_type: string | null;
+    file_name: string | null;
+    size: number | null;
+    is_video: boolean;
+    is_gif: boolean;
+    url: string | null;
+    title: string | null;
+}
+
+export interface SignalRecipientLookup {
+    thread_id: string;
+    display_name: string;
+    phone_number: string | null;
+    matched_by: "username" | "phone" | "contact" | string;
+}
+
+export interface SignalAccountSettings {
+    given_name: string;
+    family_name: string;
+    about: string;
+    about_emoji: string;
+    username: string | null;
+    phone_number: string | null;
+    device_name: string;
+    read_receipts: boolean;
+    typing_indicators: boolean;
+    link_previews: boolean;
+    unidentified_delivery_indicators: boolean;
+}
+
+export interface UpdateAccountSettingsParams {
+    givenName?: string | null;
+    familyName?: string | null;
+    about?: string | null;
+    aboutEmoji?: string | null;
+    removeAvatar?: boolean;
+    readReceipts?: boolean | null;
+    typingIndicators?: boolean | null;
+    linkPreviews?: boolean | null;
+    unidentifiedDeliveryIndicators?: boolean | null;
+}
+
+export interface SignalStickerEntry {
+    id: number;
+    emoji: string | null;
+    content_type: string;
+}
+
+export interface SignalStickerPackSummary {
+    pack_id: string;
+    pack_key: string;
+    title: string;
+    author: string;
+    cover_id: number | null;
+    stickers: SignalStickerEntry[];
+}
+
 export interface SignalAttachment {
     index: number;
     content_type: string;
@@ -124,7 +254,15 @@ export interface SignalThreadSummary {
     pin_order: number | null;
     is_archived: boolean;
     is_muted: boolean;
+    muted_until: number | null;
     is_blocked: boolean;
+    is_message_request: boolean;
+    nickname: string | null;
+    note: string | null;
+    chat_theme: string;
+    safety_number_changed: boolean;
+    is_verified: boolean;
+    pinned_messages: SignalPinnedMessage[];
     expire_timer: number;
     last_message: string | null;
     last_timestamp: number | null;
@@ -151,6 +289,8 @@ export interface SignalMessage {
     body_ranges: SignalBodyRange[];
     previews: SignalLinkPreview[];
     sticker: SignalSticker | null;
+    poll: SignalPoll | null;
+    is_pinned: boolean;
     is_view_once: boolean;
     is_view_once_viewed: boolean;
     expires_in_seconds: number;
@@ -174,7 +314,7 @@ export interface SignalSearchResult {
 export interface SignalGroupMember {
     id: string;
     name: string;
-    role: "admin" | "member" | string;
+    role: "admin" | "member" | "requesting" | string;
     is_self: boolean;
 }
 
@@ -186,6 +326,12 @@ export interface SignalGroupInfo {
     is_admin: boolean;
     members: SignalGroupMember[];
     pending_count: number;
+    invite_link_url: string | null;
+    invite_link_mode: "off" | "on" | "admin_approval" | string;
+    attributes_access: "member" | "admin" | string;
+    members_access: "member" | "admin" | string;
+    announcements_only: boolean;
+    requesting_members: SignalGroupMember[];
 }
 
 export interface SendQuoteInput {
@@ -204,6 +350,7 @@ export interface SendBodyRangeInput {
 export interface SendMessageOptions {
     quote?: SendQuoteInput | null;
     bodyRanges?: SendBodyRangeInput[];
+    skipLinkPreview?: boolean;
 }
 
 export interface SendAttachmentItem {
@@ -237,7 +384,13 @@ export interface UpdateThreadStateParams {
     pinned?: boolean | null;
     archived?: boolean | null;
     muted?: boolean | null;
+    mutedUntil?: number | null;
     blocked?: boolean | null;
+}
+
+export interface GroupRoleChangeInput {
+    memberId: string;
+    role: "admin" | "member";
 }
 
 export interface UpdateGroupParams {
@@ -246,6 +399,17 @@ export interface UpdateGroupParams {
     description?: string | null;
     addMemberIds?: string[];
     removeMemberIds?: string[];
+    expireTimer?: number | null;
+    roleChanges?: GroupRoleChangeInput[];
+    avatarFilePath?: string | null;
+    clearAvatar?: boolean;
+    inviteLinkMode?: "off" | "on" | "admin_approval" | null;
+    resetInviteLink?: boolean;
+    attributesAccess?: "member" | "admin" | null;
+    membersAccess?: "member" | "admin" | null;
+    announcementsOnly?: boolean | null;
+    approveRequestingIds?: string[];
+    rejectRequestingIds?: string[];
 }
 
 export type SignalGifProvider = "klipy" | "giphy";
@@ -350,6 +514,7 @@ export function signalSendMessage(
         body,
         quote: mapQuoteInput(options?.quote),
         bodyRanges: options?.bodyRanges?.length ? mapBodyRangesInput(options.bodyRanges) : null,
+        skipLinkPreview: options?.skipLinkPreview ?? false,
     });
 }
 
@@ -430,6 +595,7 @@ export function signalUpdateThreadState(params: UpdateThreadStateParams): Promis
             pinned: params.pinned ?? null,
             archived: params.archived ?? null,
             muted: params.muted ?? null,
+            mutedUntil: params.mutedUntil ?? null,
             blocked: params.blocked ?? null,
         },
     });
@@ -486,6 +652,17 @@ export function signalUpdateGroup(params: UpdateGroupParams): Promise<SignalGrou
             description: params.description ?? null,
             addMemberIds: params.addMemberIds ?? [],
             removeMemberIds: params.removeMemberIds ?? [],
+            expireTimer: params.expireTimer ?? null,
+            roleChanges: params.roleChanges ?? [],
+            avatarFilePath: params.avatarFilePath ?? null,
+            clearAvatar: params.clearAvatar ?? false,
+            inviteLinkMode: params.inviteLinkMode ?? null,
+            resetInviteLink: params.resetInviteLink ?? false,
+            attributesAccess: params.attributesAccess ?? null,
+            membersAccess: params.membersAccess ?? null,
+            announcementsOnly: params.announcementsOnly ?? null,
+            approveRequestingIds: params.approveRequestingIds ?? [],
+            rejectRequestingIds: params.rejectRequestingIds ?? [],
         },
     });
 }
@@ -579,6 +756,213 @@ export function signalReorderFolders(orderedIds: string[]): Promise<SignalChatFo
     return invoke<SignalChatFolder[]>("signal_reorder_folders", { orderedIds });
 }
 
+export function signalPinMessage(
+    threadId: string,
+    targetAuthorId: string,
+    targetTimestamp: number,
+    durationSeconds: number | null = null,
+): Promise<SignalPinnedMessage[]> {
+    return invoke<SignalPinnedMessage[]>("signal_pin_message", {
+        threadId,
+        targetAuthorId,
+        targetTimestamp,
+        durationSeconds,
+    });
+}
+
+export function signalUnpinMessage(
+    threadId: string,
+    targetAuthorId: string,
+    targetTimestamp: number,
+): Promise<SignalPinnedMessage[]> {
+    return invoke<SignalPinnedMessage[]>("signal_unpin_message", {
+        threadId,
+        targetAuthorId,
+        targetTimestamp,
+    });
+}
+
+export function signalCreatePoll(
+    threadId: string,
+    question: string,
+    options: string[],
+    allowMultiple: boolean,
+): Promise<SignalMessage> {
+    return invoke<SignalMessage>("signal_create_poll", {
+        threadId,
+        question,
+        options,
+        allowMultiple,
+    });
+}
+
+export function signalVotePoll(
+    threadId: string,
+    targetAuthorId: string,
+    targetTimestamp: number,
+    optionIndexes: number[],
+): Promise<SignalPoll> {
+    return invoke<SignalPoll>("signal_vote_poll", {
+        threadId,
+        targetAuthorId,
+        targetTimestamp,
+        optionIndexes,
+    });
+}
+
+export function signalTerminatePoll(
+    threadId: string,
+    targetTimestamp: number,
+): Promise<SignalPoll> {
+    return invoke<SignalPoll>("signal_terminate_poll", {
+        threadId,
+        targetTimestamp,
+    });
+}
+
+export function signalListThreadMedia(
+    threadId: string,
+    kind: "media" | "files" | "links",
+    limit = 200,
+): Promise<SignalThreadMediaItem[]> {
+    return invoke<SignalThreadMediaItem[]>("signal_list_thread_media", {
+        threadId,
+        kind,
+        limit,
+    });
+}
+
+export function signalSaveAttachmentFile(
+    threadId: string,
+    timestamp: number,
+    attachmentIndex: number,
+    destinationPath: string,
+): Promise<void> {
+    return invoke<void>("signal_save_attachment_file", {
+        threadId,
+        timestamp,
+        attachmentIndex,
+        destinationPath,
+    });
+}
+
+export function signalLookupRecipient(query: string): Promise<SignalRecipientLookup[]> {
+    return invoke<SignalRecipientLookup[]>("signal_lookup_recipient", { query });
+}
+
+export function signalRespondMessageRequest(
+    threadId: string,
+    action: "accept" | "delete" | "block" | "block_and_delete",
+): Promise<void> {
+    return invoke<void>("signal_respond_message_request", { threadId, action });
+}
+
+export function signalGetSafetyNumber(threadId: string): Promise<SignalSafetyNumber> {
+    return invoke<SignalSafetyNumber>("signal_get_safety_number", { threadId });
+}
+
+export function signalSetIdentityVerified(
+    threadId: string,
+    verified: boolean,
+): Promise<SignalSafetyNumber> {
+    return invoke<SignalSafetyNumber>("signal_set_identity_verified", { threadId, verified });
+}
+
+export function signalDismissSafetyChange(threadId: string): Promise<void> {
+    return invoke<void>("signal_dismiss_safety_change", { threadId });
+}
+
+export function signalGetMessageInfo(
+    threadId: string,
+    timestamp: number,
+): Promise<SignalMessageInfo> {
+    return invoke<SignalMessageInfo>("signal_get_message_info", { threadId, timestamp });
+}
+
+export function signalUpdateContactNickname(
+    threadId: string,
+    given: string,
+    family: string,
+    note: string,
+): Promise<void> {
+    return invoke<void>("signal_update_contact_nickname", { threadId, given, family, note });
+}
+
+export function signalClearConversation(
+    threadId: string,
+    syncToDevices: boolean,
+): Promise<void> {
+    return invoke<void>("signal_clear_conversation", { threadId, syncToDevices });
+}
+
+export function signalGetAccountSettings(): Promise<SignalAccountSettings> {
+    return invoke<SignalAccountSettings>("signal_get_account_settings");
+}
+
+export function signalUpdateAccountSettings(
+    params: UpdateAccountSettingsParams,
+): Promise<SignalAccountSettings> {
+    return invoke<SignalAccountSettings>("signal_update_account_settings", {
+        update: {
+            givenName: params.givenName ?? null,
+            familyName: params.familyName ?? null,
+            about: params.about ?? null,
+            aboutEmoji: params.aboutEmoji ?? null,
+            removeAvatar: params.removeAvatar ?? false,
+            readReceipts: params.readReceipts ?? null,
+            typingIndicators: params.typingIndicators ?? null,
+            linkPreviews: params.linkPreviews ?? null,
+            unidentifiedDeliveryIndicators: params.unidentifiedDeliveryIndicators ?? null,
+        },
+    });
+}
+
+export function signalGenerateLinkPreview(body: string): Promise<SignalLinkPreview | null> {
+    return invoke<SignalLinkPreview | null>("signal_generate_link_preview", { body });
+}
+
+export function signalListStickerPacks(): Promise<SignalStickerPackSummary[]> {
+    return invoke<SignalStickerPackSummary[]>("signal_list_sticker_packs");
+}
+
+export function signalGetStickerImage(
+    packId: string,
+    packKey: string,
+    stickerId: number,
+): Promise<SignalAttachmentData> {
+    return invoke<SignalAttachmentData>("signal_get_sticker_image", {
+        packId,
+        packKey,
+        stickerId,
+    });
+}
+
+export function signalInstallStickerPack(input: string): Promise<SignalStickerPackSummary> {
+    return invoke<SignalStickerPackSummary>("signal_install_sticker_pack", { input });
+}
+
+export function signalRemoveStickerPack(packId: string): Promise<void> {
+    return invoke<void>("signal_remove_sticker_pack", { packId });
+}
+
+export function signalSendSticker(
+    threadId: string,
+    packId: string,
+    packKey: string,
+    stickerId: number,
+): Promise<SignalMessage> {
+    return invoke<SignalMessage>("signal_send_sticker", {
+        threadId,
+        packId,
+        packKey,
+        stickerId,
+    });
+}
+
+export function signalSetChatTheme(threadId: string, theme: string): Promise<string> {
+    return invoke<string>("signal_set_chat_theme", { threadId, theme });
+}
+
 export function onSignalLinkingUri(
     handler: (payload: SignalLinkingUriEvent) => void,
 ): Promise<UnlistenFn> {
@@ -655,6 +1039,30 @@ export function onSignalSyncProgress(
     handler: (payload: SignalSyncProgressEvent) => void,
 ): Promise<UnlistenFn> {
     return listen<SignalSyncProgressEvent>("signal_sync_progress", (event) =>
+        handler(event.payload),
+    );
+}
+
+export function onSignalPinnedUpdated(
+    handler: (payload: SignalPinnedUpdatedEvent) => void,
+): Promise<UnlistenFn> {
+    return listen<SignalPinnedUpdatedEvent>("signal_pinned_updated", (event) =>
+        handler(event.payload),
+    );
+}
+
+export function onSignalPollUpdated(
+    handler: (payload: SignalPollUpdatedEvent) => void,
+): Promise<UnlistenFn> {
+    return listen<SignalPollUpdatedEvent>("signal_poll_updated", (event) =>
+        handler(event.payload),
+    );
+}
+
+export function onSignalSafetyChanged(
+    handler: (payload: SignalSafetyChangedEvent) => void,
+): Promise<UnlistenFn> {
+    return listen<SignalSafetyChangedEvent>("signal_safety_changed", (event) =>
         handler(event.payload),
     );
 }

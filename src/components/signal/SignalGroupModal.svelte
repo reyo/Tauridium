@@ -1,5 +1,6 @@
 <script lang="ts">
     import { onDestroy, onMount } from "svelte";
+    import { open as openDialog } from "@tauri-apps/plugin-dialog";
     import {
         signalCreateGroup,
         signalGetGroupInfo,
@@ -43,6 +44,11 @@
     let titleDraft = $state("");
     let descriptionDraft = $state("");
     let expireSeconds = $state(0);
+    let inviteLinkMode = $state<"off" | "on" | "admin_approval">("off");
+    let attributesAccess = $state<"member" | "admin">("member");
+    let membersAccess = $state<"member" | "admin">("member");
+    let announcementsOnly = $state(false);
+    let copiedLink = $state(false);
     let contactFilter = $state("");
     let selectedAddIds = $state<string[]>([]);
     let confirmLeave = $state(false);
@@ -68,6 +74,20 @@
         }, 2400);
     }
 
+    function hydrateInfo(info: SignalGroupInfo) {
+        groupInfo = info;
+        titleDraft = info.title;
+        descriptionDraft = info.description ?? "";
+        expireSeconds = info.expire_timer;
+        inviteLinkMode =
+            info.invite_link_mode === "on" || info.invite_link_mode === "admin_approval"
+                ? info.invite_link_mode
+                : "off";
+        attributesAccess = info.attributes_access === "admin" ? "admin" : "member";
+        membersAccess = info.members_access === "admin" ? "admin" : "member";
+        announcementsOnly = info.announcements_only;
+    }
+
     function toggleContact(threadIdVal: string) {
         if (selectedAddIds.includes(threadIdVal)) {
             selectedAddIds = selectedAddIds.filter((id) => id !== threadIdVal);
@@ -81,11 +101,7 @@
         loading = true;
         errorMsg = null;
         try {
-            const info = await signalGetGroupInfo(threadId);
-            groupInfo = info;
-            titleDraft = info.title;
-            descriptionDraft = info.description ?? "";
-            expireSeconds = info.expire_timer;
+            hydrateInfo(await signalGetGroupInfo(threadId));
         } catch (err) {
             errorMsg = `${err}`;
         } finally {
@@ -124,12 +140,28 @@
             let updated = groupInfo;
             const titleChanged = nextTitle !== groupInfo.title;
             const descChanged = descriptionDraft.trim() !== (groupInfo.description ?? "");
-            if (titleChanged || descChanged || selectedAddIds.length > 0) {
+            const inviteChanged = inviteLinkMode !== groupInfo.invite_link_mode;
+            const attrChanged = attributesAccess !== groupInfo.attributes_access;
+            const memChanged = membersAccess !== groupInfo.members_access;
+            const annChanged = announcementsOnly !== groupInfo.announcements_only;
+            if (
+                titleChanged ||
+                descChanged ||
+                selectedAddIds.length > 0 ||
+                inviteChanged ||
+                attrChanged ||
+                memChanged ||
+                annChanged
+            ) {
                 updated = await signalUpdateGroup({
                     threadId,
                     title: titleChanged ? nextTitle : null,
                     description: descChanged ? descriptionDraft.trim() : null,
                     addMemberIds: selectedAddIds,
+                    inviteLinkMode: inviteChanged ? inviteLinkMode : null,
+                    attributesAccess: attrChanged ? attributesAccess : null,
+                    membersAccess: memChanged ? membersAccess : null,
+                    announcementsOnly: annChanged ? announcementsOnly : null,
                 });
                 selectedAddIds = [];
             }
@@ -137,10 +169,111 @@
                 const applied = await signalSetExpireTimer(threadId, expireSeconds);
                 updated = { ...updated, expire_timer: applied };
             }
-            groupInfo = updated;
-            titleDraft = updated.title;
-            descriptionDraft = updated.description ?? "";
-            expireSeconds = updated.expire_timer;
+            hydrateInfo(updated);
+            await onUpdated?.(updated);
+            flashSaved();
+        } catch (err) {
+            errorMsg = `${err}`;
+        } finally {
+            saving = false;
+        }
+    }
+
+    async function handleUploadAvatar() {
+        if (!threadId || saving) return;
+        try {
+            const picked = await openDialog({
+                multiple: false,
+                filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp"] }],
+            });
+            if (typeof picked !== "string" || !picked) return;
+            saving = true;
+            errorMsg = null;
+            const updated = await signalUpdateGroup({ threadId, avatarFilePath: picked });
+            hydrateInfo(updated);
+            await onUpdated?.(updated);
+            flashSaved();
+        } catch (err) {
+            errorMsg = `${err}`;
+        } finally {
+            saving = false;
+        }
+    }
+
+    async function handleClearAvatar() {
+        if (!threadId || saving) return;
+        saving = true;
+        errorMsg = null;
+        try {
+            const updated = await signalUpdateGroup({ threadId, clearAvatar: true });
+            hydrateInfo(updated);
+            await onUpdated?.(updated);
+            flashSaved();
+        } catch (err) {
+            errorMsg = `${err}`;
+        } finally {
+            saving = false;
+        }
+    }
+
+    async function handleResetInviteLink() {
+        if (!threadId || saving) return;
+        saving = true;
+        errorMsg = null;
+        try {
+            const updated = await signalUpdateGroup({ threadId, resetInviteLink: true });
+            hydrateInfo(updated);
+            await onUpdated?.(updated);
+            flashSaved();
+        } catch (err) {
+            errorMsg = `${err}`;
+        } finally {
+            saving = false;
+        }
+    }
+
+    async function handleCopyInviteLink() {
+        if (!groupInfo?.invite_link_url) return;
+        try {
+            await navigator.clipboard.writeText(groupInfo.invite_link_url);
+            copiedLink = true;
+            setTimeout(() => (copiedLink = false), 1600);
+        } catch {
+            errorMsg = "Could not copy invite link.";
+        }
+    }
+
+    async function handleToggleRole(memberId: string, currentRole: string) {
+        if (!threadId || saving) return;
+        saving = true;
+        errorMsg = null;
+        try {
+            const nextRole = currentRole === "admin" ? "member" : "admin";
+            const updated = await signalUpdateGroup({
+                threadId,
+                roleChanges: [{ memberId, role: nextRole }],
+            });
+            hydrateInfo(updated);
+            await onUpdated?.(updated);
+            flashSaved();
+        } catch (err) {
+            errorMsg = `${err}`;
+        } finally {
+            saving = false;
+        }
+    }
+
+    async function handleRequestDecision(memberId: string, approve: boolean) {
+        if (!threadId || saving) return;
+        saving = true;
+        errorMsg = null;
+        try {
+            const updated = await signalUpdateGroup({
+                threadId,
+                approveRequestingIds: approve ? [memberId] : [],
+                rejectRequestingIds: approve ? [] : [memberId],
+            });
+            hydrateInfo(updated);
             await onUpdated?.(updated);
             flashSaved();
         } catch (err) {
@@ -159,7 +292,7 @@
                 threadId,
                 removeMemberIds: [memberId],
             });
-            groupInfo = updated;
+            hydrateInfo(updated);
             await onUpdated?.(updated);
             flashSaved();
         } catch (err) {
@@ -316,6 +449,28 @@
                     ></textarea>
                 </label>
 
+                <div class="section">
+                    <div class="section-title">Group Avatar</div>
+                    <div class="inline-actions">
+                        <button
+                            class="secondary-btn"
+                            type="button"
+                            disabled={saving}
+                            onclick={() => void handleUploadAvatar()}
+                        >
+                            Upload Photo
+                        </button>
+                        <button
+                            class="secondary-btn"
+                            type="button"
+                            disabled={saving}
+                            onclick={() => void handleClearAvatar()}
+                        >
+                            Remove Photo
+                        </button>
+                    </div>
+                </div>
+
                 <label class="field">
                     <span>Disappearing messages</span>
                     <select class="modal-input" bind:value={expireSeconds} disabled={saving}>
@@ -324,6 +479,105 @@
                         {/each}
                     </select>
                 </label>
+
+                <div class="section">
+                    <div class="section-title">Group Link</div>
+                    <select
+                        class="modal-input"
+                        bind:value={inviteLinkMode}
+                        disabled={saving || !groupInfo.is_admin}
+                    >
+                        <option value="off">Off</option>
+                        <option value="on">On (anyone can join)</option>
+                        <option value="admin_approval">Admin approval required</option>
+                    </select>
+                    {#if groupInfo.invite_link_url}
+                        <div class="inline-actions">
+                            <input
+                                class="modal-input"
+                                type="text"
+                                readonly
+                                value={groupInfo.invite_link_url}
+                            />
+                            <button
+                                class="secondary-btn"
+                                type="button"
+                                onclick={() => void handleCopyInviteLink()}
+                            >
+                                {copiedLink ? "Copied" : "Copy"}
+                            </button>
+                            {#if groupInfo.is_admin}
+                                <button
+                                    class="secondary-btn"
+                                    type="button"
+                                    disabled={saving}
+                                    onclick={() => void handleResetInviteLink()}
+                                >
+                                    Reset
+                                </button>
+                            {/if}
+                        </div>
+                    {/if}
+                </div>
+
+                {#if groupInfo.is_admin}
+                    <div class="section">
+                        <div class="section-title">Permissions</div>
+                        <div class="perm-grid">
+                            <label class="field">
+                                <span>Edit group info</span>
+                                <select class="modal-input" bind:value={attributesAccess} disabled={saving}>
+                                    <option value="member">All members</option>
+                                    <option value="admin">Only admins</option>
+                                </select>
+                            </label>
+                            <label class="field">
+                                <span>Add members</span>
+                                <select class="modal-input" bind:value={membersAccess} disabled={saving}>
+                                    <option value="member">All members</option>
+                                    <option value="admin">Only admins</option>
+                                </select>
+                            </label>
+                        </div>
+                        <label class="pick-row">
+                            <input type="checkbox" bind:checked={announcementsOnly} disabled={saving} />
+                            <span>Only admins can send messages (announcements only)</span>
+                        </label>
+                    </div>
+                {/if}
+
+                {#if groupInfo.requesting_members.length > 0 && groupInfo.is_admin}
+                    <div class="section">
+                        <div class="section-title">
+                            Join Requests ({groupInfo.requesting_members.length})
+                        </div>
+                        <div class="member-list">
+                            {#each groupInfo.requesting_members as req (req.id)}
+                                <div class="member-row">
+                                    <span class="member-name">{req.name}</span>
+                                    <div class="inline-actions">
+                                        <button
+                                            class="secondary-btn mini"
+                                            type="button"
+                                            disabled={saving}
+                                            onclick={() => void handleRequestDecision(req.id, true)}
+                                        >
+                                            Approve
+                                        </button>
+                                        <button
+                                            class="ghost-danger"
+                                            type="button"
+                                            disabled={saving}
+                                            onclick={() => void handleRequestDecision(req.id, false)}
+                                        >
+                                            Deny
+                                        </button>
+                                    </div>
+                                </div>
+                            {/each}
+                        </div>
+                    </div>
+                {/if}
 
                 <div class="section">
                     <div class="section-title">
@@ -342,14 +596,24 @@
                                     {/if}
                                 </span>
                                 {#if groupInfo.is_admin && !member.is_self}
-                                    <button
-                                        class="ghost-danger"
-                                        type="button"
-                                        disabled={saving}
-                                        onclick={() => void handleRemoveMember(member.id)}
-                                    >
-                                        Remove
-                                    </button>
+                                    <div class="inline-actions">
+                                        <button
+                                            class="secondary-btn mini"
+                                            type="button"
+                                            disabled={saving}
+                                            onclick={() => void handleToggleRole(member.id, member.role)}
+                                        >
+                                            {member.role === "admin" ? "Demote" : "Make Admin"}
+                                        </button>
+                                        <button
+                                            class="ghost-danger"
+                                            type="button"
+                                            disabled={saving}
+                                            onclick={() => void handleRemoveMember(member.id)}
+                                        >
+                                            Remove
+                                        </button>
+                                    </div>
                                 {/if}
                             </div>
                         {/each}
@@ -637,6 +901,23 @@
         background: rgba(229, 72, 77, 0.14);
         border-color: rgba(229, 72, 77, 0.45);
         color: #e5484d;
+    }
+
+    .inline-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+    }
+
+    .perm-grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+    }
+
+    .secondary-btn.mini {
+        padding: 2px 7px;
+        font-size: 11px;
     }
 
     button:disabled {

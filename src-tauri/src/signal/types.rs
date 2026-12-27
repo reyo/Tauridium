@@ -25,6 +25,9 @@ pub(crate) const EVENT_FOLDERS_UPDATED: &str = "signal_folders_updated";
 pub(crate) const EVENT_RECEIPT_UPDATED: &str = "signal_receipt_updated";
 pub(crate) const EVENT_REACTION_UPDATED: &str = "signal_reaction_updated";
 pub(crate) const EVENT_SYNC_PROGRESS: &str = "signal_sync_progress";
+pub(crate) const EVENT_PINNED_UPDATED: &str = "signal_pinned_updated";
+pub(crate) const EVENT_POLL_UPDATED: &str = "signal_poll_updated";
+pub(crate) const EVENT_SAFETY_CHANGED: &str = "signal_safety_changed";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -140,6 +143,128 @@ pub(crate) struct SignalSticker {
     pub has_data: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct SignalPollOption {
+    pub index: u32,
+    pub text: String,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct SignalPoll {
+    pub question: String,
+    pub allow_multiple: bool,
+    pub closed: bool,
+    pub options: Vec<SignalPollOption>,
+    pub my_votes: Vec<u32>,
+    pub total_voters: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct SignalPollUpdatedEvent {
+    pub thread_id: String,
+    pub target_timestamp: u64,
+    pub poll: SignalPoll,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct SignalPinnedMessage {
+    pub target_author_id: String,
+    pub target_timestamp: u64,
+    pub preview_text: String,
+    pub sender_name: String,
+    pub expires_at: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct SignalPinnedUpdatedEvent {
+    pub thread_id: String,
+    pub pinned_messages: Vec<SignalPinnedMessage>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct SignalSafetyChangedEvent {
+    pub thread_id: String,
+    pub changed: bool,
+    pub is_verified: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct SignalSafetyNumber {
+    pub thread_id: String,
+    pub display_number: String,
+    pub qr_svg: String,
+    pub is_verified: bool,
+    pub changed: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct SignalMessageRecipientStatus {
+    pub recipient_id: String,
+    pub recipient_name: String,
+    pub delivered_at: Option<u64>,
+    pub read_at: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct SignalMessageInfo {
+    pub thread_id: String,
+    pub timestamp: u64,
+    pub sender_name: String,
+    pub is_outgoing: bool,
+    pub delivery_status: String,
+    pub body_length: usize,
+    pub attachment_count: usize,
+    pub recipients: Vec<SignalMessageRecipientStatus>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct SignalThreadMediaItem {
+    pub kind: String,
+    pub timestamp: u64,
+    pub sender_name: String,
+    pub attachment_index: Option<usize>,
+    pub content_type: Option<String>,
+    pub file_name: Option<String>,
+    pub size: Option<u32>,
+    pub is_video: bool,
+    pub is_gif: bool,
+    pub url: Option<String>,
+    pub title: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct SignalAccountSettings {
+    pub given_name: String,
+    pub family_name: String,
+    pub about: String,
+    pub about_emoji: String,
+    pub username: Option<String>,
+    pub phone_number: Option<String>,
+    pub device_name: String,
+    pub read_receipts: bool,
+    pub typing_indicators: bool,
+    pub link_previews: bool,
+    pub unidentified_delivery_indicators: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct SignalStickerEntry {
+    pub id: u32,
+    pub emoji: Option<String>,
+    pub content_type: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct SignalStickerPackSummary {
+    pub pack_id: String,
+    pub pack_key: String,
+    pub title: String,
+    pub author: String,
+    pub cover_id: Option<u32>,
+    pub stickers: Vec<SignalStickerEntry>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct SignalAttachment {
     pub index: usize,
@@ -172,7 +297,15 @@ pub(crate) struct SignalThreadSummary {
     pub pin_order: Option<u32>,
     pub is_archived: bool,
     pub is_muted: bool,
+    pub muted_until: Option<u64>,
     pub is_blocked: bool,
+    pub is_message_request: bool,
+    pub nickname: Option<String>,
+    pub note: Option<String>,
+    pub chat_theme: String,
+    pub safety_number_changed: bool,
+    pub is_verified: bool,
+    pub pinned_messages: Vec<SignalPinnedMessage>,
     pub expire_timer: u32,
     pub last_message: Option<String>,
     pub last_timestamp: Option<u64>,
@@ -200,6 +333,8 @@ pub(crate) struct SignalMessage {
     pub body_ranges: Vec<SignalBodyRange>,
     pub previews: Vec<SignalLinkPreview>,
     pub sticker: Option<SignalSticker>,
+    pub poll: Option<SignalPoll>,
+    pub is_pinned: bool,
     pub is_view_once: bool,
     pub is_view_once_viewed: bool,
     pub expires_in_seconds: u32,
@@ -239,6 +374,12 @@ pub(crate) struct SignalGroupInfo {
     pub is_admin: bool,
     pub members: Vec<SignalGroupMember>,
     pub pending_count: usize,
+    pub invite_link_url: Option<String>,
+    pub invite_link_mode: String,
+    pub attributes_access: String,
+    pub members_access: String,
+    pub announcements_only: bool,
+    pub requesting_members: Vec<SignalGroupMember>,
 }
 
 fn default_show_muted_chats() -> bool {
@@ -308,8 +449,12 @@ pub(crate) fn decode_group_master_key(hex: &str) -> Option<GroupMasterKeyBytes> 
 }
 
 pub(crate) fn render_qr_svg(uri: &str) -> Result<String, String> {
-    let code = QrCode::new(uri.as_bytes())
-        .map_err(|error| format!("Unable to encode Signal linking QR code: {error}"))?;
+    render_qr_bytes_svg(uri.as_bytes())
+}
+
+pub(crate) fn render_qr_bytes_svg(bytes: &[u8]) -> Result<String, String> {
+    let code =
+        QrCode::new(bytes).map_err(|error| format!("Unable to encode Signal QR code: {error}"))?;
     Ok(code
         .render::<svg::Color<'_>>()
         .min_dimensions(220, 220)
@@ -472,6 +617,37 @@ pub(crate) struct ExtractedQuote {
     pub attachment_label: Option<String>,
 }
 
+pub(crate) struct ExtractedPollCreate {
+    pub question: String,
+    pub allow_multiple: bool,
+    pub options: Vec<String>,
+}
+
+pub(crate) struct ExtractedPollVote {
+    pub thread: Thread,
+    pub voter_id: String,
+    pub target_timestamp: u64,
+    pub option_indexes: Vec<u32>,
+    pub vote_count: u32,
+}
+
+pub(crate) struct ExtractedPollTerminate {
+    pub thread: Thread,
+    pub target_timestamp: u64,
+}
+
+pub(crate) struct ExtractedPinMessage {
+    pub thread: Thread,
+    pub target_author_id: String,
+    pub target_timestamp: u64,
+    pub expires_at: Option<u64>,
+}
+
+pub(crate) struct ExtractedUnpinMessage {
+    pub thread: Thread,
+    pub target_timestamp: u64,
+}
+
 pub(crate) struct ExtractedMessage {
     pub thread: Thread,
     pub sender_id: String,
@@ -484,6 +660,7 @@ pub(crate) struct ExtractedMessage {
     pub body_ranges: Vec<SignalBodyRange>,
     pub previews: Vec<SignalLinkPreview>,
     pub sticker: Option<SignalSticker>,
+    pub poll_create: Option<ExtractedPollCreate>,
     pub is_view_once: bool,
     pub expires_in_seconds: u32,
 }
@@ -576,6 +753,92 @@ pub(crate) fn extract_edit_message(content: &Content) -> Option<ExtractedEdit> {
         edit_timestamp,
         body,
         body_ranges,
+    })
+}
+
+fn decode_aci_binary(bytes: &[u8]) -> Option<String> {
+    let sid = ServiceId::parse_from_service_id_binary(bytes)
+        .or_else(|| Uuid::from_slice(bytes).ok().map(|u| Aci::from(u).into()))?;
+    Some(sid.service_id_string())
+}
+
+pub(crate) fn extract_poll_create_from_dm(dm: &DataMessage) -> Option<ExtractedPollCreate> {
+    let poll = dm.poll_create.as_ref()?;
+    let question = poll.question.as_deref().unwrap_or("").trim().to_owned();
+    let options: Vec<String> = poll
+        .options
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if question.is_empty() || options.len() < 2 {
+        return None;
+    }
+    Some(ExtractedPollCreate {
+        question,
+        allow_multiple: poll.allow_multiple.unwrap_or(false),
+        options,
+    })
+}
+
+pub(crate) fn extract_poll_vote(content: &Content) -> Option<ExtractedPollVote> {
+    let thread = Thread::try_from(content).ok()?;
+    let (dm, _is_sync_sent) = extract_data_message(content)?;
+    let vote = dm.poll_vote.as_ref()?;
+    let target_timestamp = vote.target_sent_timestamp?;
+    Some(ExtractedPollVote {
+        thread,
+        voter_id: content.metadata.sender.service_id_string(),
+        target_timestamp,
+        option_indexes: vote.option_indexes.clone(),
+        vote_count: vote.vote_count.unwrap_or(0),
+    })
+}
+
+pub(crate) fn extract_poll_terminate(content: &Content) -> Option<ExtractedPollTerminate> {
+    let thread = Thread::try_from(content).ok()?;
+    let (dm, _is_sync_sent) = extract_data_message(content)?;
+    let terminate = dm.poll_terminate.as_ref()?;
+    let target_timestamp = terminate.target_sent_timestamp?;
+    Some(ExtractedPollTerminate {
+        thread,
+        target_timestamp,
+    })
+}
+
+pub(crate) fn extract_pin_message(content: &Content, now_ms: u64) -> Option<ExtractedPinMessage> {
+    use presage::libsignal_service::proto::data_message::pin_message::PinDuration;
+    let thread = Thread::try_from(content).ok()?;
+    let (dm, _is_sync_sent) = extract_data_message(content)?;
+    let pin = dm.pin_message.as_ref()?;
+    let target_timestamp = pin.target_sent_timestamp?;
+    let target_author_id = pin
+        .target_author_aci_binary
+        .as_deref()
+        .and_then(decode_aci_binary)
+        .unwrap_or_default();
+    let expires_at = match pin.pin_duration {
+        Some(PinDuration::PinDurationSeconds(secs)) if secs > 0 => {
+            Some(now_ms.saturating_add(u64::from(secs).saturating_mul(1000)))
+        }
+        _ => None,
+    };
+    Some(ExtractedPinMessage {
+        thread,
+        target_author_id,
+        target_timestamp,
+        expires_at,
+    })
+}
+
+pub(crate) fn extract_unpin_message(content: &Content) -> Option<ExtractedUnpinMessage> {
+    let thread = Thread::try_from(content).ok()?;
+    let (dm, _is_sync_sent) = extract_data_message(content)?;
+    let unpin = dm.unpin_message.as_ref()?;
+    let target_timestamp = unpin.target_sent_timestamp?;
+    Some(ExtractedUnpinMessage {
+        thread,
+        target_timestamp,
     })
 }
 
@@ -754,6 +1017,7 @@ pub(crate) fn extract_display_message_in_thread(
             body_ranges: Vec::new(),
             previews: Vec::new(),
             sticker: None,
+            poll_create: None,
             is_view_once: false,
             expires_in_seconds: 0,
         });
@@ -764,21 +1028,35 @@ pub(crate) fn extract_display_message_in_thread(
         None => Thread::try_from(content).ok()?,
     };
     let (dm, is_sync_sent) = extract_data_message(content)?;
-    if dm.delete.is_some() || dm.admin_delete.is_some() || dm.reaction.is_some() {
+    if dm.delete.is_some()
+        || dm.admin_delete.is_some()
+        || dm.reaction.is_some()
+        || dm.poll_vote.is_some()
+        || dm.poll_terminate.is_some()
+        || dm.pin_message.is_some()
+        || dm.unpin_message.is_some()
+    {
         return None;
     }
 
     let body = dm.body.as_deref().unwrap_or("").trim();
     let attachments = map_attachments(&dm.attachments);
     let sticker = extract_sticker(dm);
+    let poll_create = extract_poll_create_from_dm(dm);
     let is_view_once = dm.is_view_once.unwrap_or(false);
-    if body.is_empty() && attachments.is_empty() && sticker.is_none() && !is_view_once {
+    if body.is_empty()
+        && attachments.is_empty()
+        && sticker.is_none()
+        && poll_create.is_none()
+        && !is_view_once
+    {
         return None;
     }
     if (dm.flags.unwrap_or(0) & (DataMessageFlags::ExpirationTimerUpdate as u32)) != 0
         && body.is_empty()
         && attachments.is_empty()
         && sticker.is_none()
+        && poll_create.is_none()
     {
         return None;
     }
@@ -797,6 +1075,7 @@ pub(crate) fn extract_display_message_in_thread(
         body_ranges: map_body_ranges(&dm.body_ranges),
         previews: extract_previews(dm),
         sticker,
+        poll_create,
         is_view_once,
         expires_in_seconds: dm.expire_timer.unwrap_or(0),
     })
@@ -1086,5 +1365,96 @@ mod tests {
         assert_eq!(summary[1].count, 1);
         assert!(!summary[1].reacted_by_me);
         assert_eq!(summary[1].senders, vec!["Bob"]);
+    }
+
+    #[test]
+    fn extracts_polls_and_pins_and_filters_control_messages() {
+        let me = ServiceId::from(Aci::from(Uuid::from_u128(1)));
+        let peer = ServiceId::from(Aci::from(Uuid::from_u128(2)));
+        let peer_bytes = peer.service_id_binary();
+
+        let poll_msg = Content {
+            metadata: sample_metadata(peer, me, 1700000010000),
+            body: ContentBody::DataMessage(DataMessage {
+                poll_create: Some(data_message::PollCreate {
+                    question: Some("Lunch?".to_string()),
+                    allow_multiple: Some(true),
+                    options: vec!["Sushi".to_string(), "Tacos".to_string(), " ".to_string()],
+                }),
+                ..Default::default()
+            }),
+        };
+        let display_poll = extract_display_message(&poll_msg, Some(me)).unwrap();
+        let pc = display_poll.poll_create.unwrap();
+        assert_eq!(pc.question, "Lunch?");
+        assert!(pc.allow_multiple);
+        assert_eq!(pc.options, vec!["Sushi", "Tacos"]);
+
+        let vote_msg = Content {
+            metadata: sample_metadata(peer, me, 1700000011000),
+            body: ContentBody::DataMessage(DataMessage {
+                poll_vote: Some(data_message::PollVote {
+                    target_author_aci_binary: Some(peer_bytes.clone()),
+                    target_sent_timestamp: Some(1700000010000),
+                    option_indexes: vec![1],
+                    vote_count: Some(2),
+                }),
+                ..Default::default()
+            }),
+        };
+        assert!(extract_display_message(&vote_msg, Some(me)).is_none());
+        let vote = extract_poll_vote(&vote_msg).unwrap();
+        assert_eq!(vote.target_timestamp, 1700000010000);
+        assert_eq!(vote.option_indexes, vec![1]);
+        assert_eq!(vote.vote_count, 2);
+
+        let term_msg = Content {
+            metadata: sample_metadata(peer, me, 1700000012000),
+            body: ContentBody::DataMessage(DataMessage {
+                poll_terminate: Some(data_message::PollTerminate {
+                    target_sent_timestamp: Some(1700000010000),
+                }),
+                ..Default::default()
+            }),
+        };
+        assert!(extract_display_message(&term_msg, Some(me)).is_none());
+        assert_eq!(
+            extract_poll_terminate(&term_msg).unwrap().target_timestamp,
+            1700000010000
+        );
+
+        let pin_msg = Content {
+            metadata: sample_metadata(peer, me, 1700000013000),
+            body: ContentBody::DataMessage(DataMessage {
+                pin_message: Some(data_message::PinMessage {
+                    target_author_aci_binary: Some(peer_bytes.clone()),
+                    target_sent_timestamp: Some(1700000010000),
+                    pin_duration: Some(data_message::pin_message::PinDuration::PinDurationSeconds(
+                        3600,
+                    )),
+                }),
+                ..Default::default()
+            }),
+        };
+        assert!(extract_display_message(&pin_msg, Some(me)).is_none());
+        let pin = extract_pin_message(&pin_msg, 1_000).unwrap();
+        assert_eq!(pin.target_timestamp, 1700000010000);
+        assert_eq!(pin.expires_at, Some(3_601_000));
+
+        let unpin_msg = Content {
+            metadata: sample_metadata(peer, me, 1700000014000),
+            body: ContentBody::DataMessage(DataMessage {
+                unpin_message: Some(data_message::UnpinMessage {
+                    target_author_aci_binary: Some(peer_bytes),
+                    target_sent_timestamp: Some(1700000010000),
+                }),
+                ..Default::default()
+            }),
+        };
+        assert!(extract_display_message(&unpin_msg, Some(me)).is_none());
+        assert_eq!(
+            extract_unpin_message(&unpin_msg).unwrap().target_timestamp,
+            1700000010000
+        );
     }
 }

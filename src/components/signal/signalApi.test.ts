@@ -8,30 +8,49 @@ import {
     onSignalMessageDeleted,
     onSignalMessageEdited,
     onSignalMessageReceived,
+    onSignalPinnedUpdated,
+    onSignalPollUpdated,
     onSignalReactionUpdated,
     onSignalReceiptUpdated,
+    onSignalSafetyChanged,
     onSignalStatusChanged,
     onSignalSyncProgress,
     onSignalThreadsUpdated,
     onSignalTypingUpdated,
+    signalClearConversation,
     signalCreateGroup,
+    signalCreatePoll,
     signalDeleteFolder,
     signalDeleteMessage,
+    signalDismissSafetyChange,
     signalEditMessage,
     signalForwardMessage,
+    signalGenerateLinkPreview,
+    signalGetAccountSettings,
     signalGetAttachment,
     signalGetAvatar,
     signalGetGifConfig,
     signalGetGroupInfo,
+    signalGetMessageInfo,
     signalGetMessages,
+    signalGetSafetyNumber,
     signalGetSpecialMedia,
     signalGetStatus,
+    signalGetStickerImage,
+    signalInstallStickerPack,
     signalLeaveGroup,
     signalListFolders,
+    signalListStickerPacks,
+    signalListThreadMedia,
     signalListThreads,
+    signalLookupRecipient,
     signalMarkRead,
     signalMarkViewOnceViewed,
+    signalPinMessage,
+    signalRemoveStickerPack,
     signalReorderFolders,
+    signalRespondMessageRequest,
+    signalSaveAttachmentFile,
     signalSaveFolder,
     signalSearchGifs,
     signalSearchMessages,
@@ -39,15 +58,23 @@ import {
     signalSendGif,
     signalSendMessage,
     signalSendReaction,
+    signalSendSticker,
     signalSendTyping,
+    signalSetChatTheme,
     signalSetExpireTimer,
     signalSetGifConfig,
+    signalSetIdentityVerified,
     signalSetUnread,
     signalStartLinking,
     signalSyncContacts,
+    signalTerminatePoll,
     signalUnlink,
+    signalUnpinMessage,
+    signalUpdateAccountSettings,
+    signalUpdateContactNickname,
     signalUpdateGroup,
     signalUpdateThreadState,
+    signalVotePoll,
 } from "./signalApi";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -91,6 +118,7 @@ describe("signalApi", () => {
             body: "Hello Signal",
             quote: { id: 100, authorId: "abc", text: "Original" },
             bodyRanges: [{ start: 0, length: 1, style: null, mentionId: "abc" }],
+            skipLinkPreview: false,
         });
 
         await signalSendAttachment({
@@ -204,6 +232,7 @@ describe("signalApi", () => {
                 pinned: true,
                 archived: null,
                 muted: true,
+                mutedUntil: null,
                 blocked: null,
             },
         });
@@ -257,6 +286,17 @@ describe("signalApi", () => {
                 description: null,
                 addMemberIds: ["contact:def"],
                 removeMemberIds: [],
+                expireTimer: null,
+                roleChanges: [],
+                avatarFilePath: null,
+                clearAvatar: false,
+                inviteLinkMode: null,
+                resetInviteLink: false,
+                attributesAccess: null,
+                membersAccess: null,
+                announcementsOnly: null,
+                approveRequestingIds: [],
+                rejectRequestingIds: [],
             },
         });
 
@@ -456,6 +496,8 @@ describe("signalApi", () => {
                     body_ranges: [],
                     previews: [],
                     sticker: null,
+                    poll: null,
+                    is_pinned: false,
                     is_view_once: false,
                     is_view_once_viewed: false,
                     expires_in_seconds: 0,
@@ -514,5 +556,168 @@ describe("signalApi", () => {
             detail: "Importing…",
         });
         expect(onMsg).toHaveBeenCalledTimes(1);
+    });
+
+    it("invokes all Signal 1.5.0 parity commands and subscribes to new events", async () => {
+        const listeners = new Map<string, (event: { payload: unknown }) => void>();
+        vi.mocked(listen).mockImplementation(async (eventName, cb) => {
+            listeners.set(eventName, cb as (event: { payload: unknown }) => void);
+            return () => {};
+        });
+
+        await signalPinMessage("contact:a", "a", 10, 3600);
+        expect(invoke).toHaveBeenCalledWith("signal_pin_message", {
+            threadId: "contact:a",
+            targetAuthorId: "a",
+            targetTimestamp: 10,
+            durationSeconds: 3600,
+        });
+        await signalUnpinMessage("contact:a", "a", 10);
+        expect(invoke).toHaveBeenCalledWith("signal_unpin_message", {
+            threadId: "contact:a",
+            targetAuthorId: "a",
+            targetTimestamp: 10,
+        });
+        await signalCreatePoll("group:g", "Lunch?", ["Pizza", "Sushi"], true);
+        expect(invoke).toHaveBeenCalledWith("signal_create_poll", {
+            threadId: "group:g",
+            question: "Lunch?",
+            options: ["Pizza", "Sushi"],
+            allowMultiple: true,
+        });
+        await signalVotePoll("group:g", "a", 20, [1]);
+        expect(invoke).toHaveBeenCalledWith("signal_vote_poll", {
+            threadId: "group:g",
+            targetAuthorId: "a",
+            targetTimestamp: 20,
+            optionIndexes: [1],
+        });
+        await signalTerminatePoll("group:g", 20);
+        expect(invoke).toHaveBeenCalledWith("signal_terminate_poll", {
+            threadId: "group:g",
+            targetTimestamp: 20,
+        });
+        await signalListThreadMedia("group:g", "media", 50);
+        expect(invoke).toHaveBeenCalledWith("signal_list_thread_media", {
+            threadId: "group:g",
+            kind: "media",
+            limit: 50,
+        });
+        await signalSaveAttachmentFile("group:g", 30, 0, "/tmp/out.png");
+        expect(invoke).toHaveBeenCalledWith("signal_save_attachment_file", {
+            threadId: "group:g",
+            timestamp: 30,
+            attachmentIndex: 0,
+            destinationPath: "/tmp/out.png",
+        });
+        await signalLookupRecipient("@alice.01");
+        expect(invoke).toHaveBeenCalledWith("signal_lookup_recipient", { query: "@alice.01" });
+        await signalRespondMessageRequest("contact:r", "accept");
+        expect(invoke).toHaveBeenCalledWith("signal_respond_message_request", {
+            threadId: "contact:r",
+            action: "accept",
+        });
+        await signalGetSafetyNumber("contact:a");
+        expect(invoke).toHaveBeenCalledWith("signal_get_safety_number", { threadId: "contact:a" });
+        await signalSetIdentityVerified("contact:a", true);
+        expect(invoke).toHaveBeenCalledWith("signal_set_identity_verified", {
+            threadId: "contact:a",
+            verified: true,
+        });
+        await signalDismissSafetyChange("contact:a");
+        expect(invoke).toHaveBeenCalledWith("signal_dismiss_safety_change", {
+            threadId: "contact:a",
+        });
+        await signalGetMessageInfo("contact:a", 10);
+        expect(invoke).toHaveBeenCalledWith("signal_get_message_info", {
+            threadId: "contact:a",
+            timestamp: 10,
+        });
+        await signalUpdateContactNickname("contact:a", "Ali", "Ops", "On-call");
+        expect(invoke).toHaveBeenCalledWith("signal_update_contact_nickname", {
+            threadId: "contact:a",
+            given: "Ali",
+            family: "Ops",
+            note: "On-call",
+        });
+        await signalClearConversation("contact:a", true);
+        expect(invoke).toHaveBeenCalledWith("signal_clear_conversation", {
+            threadId: "contact:a",
+            syncToDevices: true,
+        });
+        await signalGetAccountSettings();
+        expect(invoke).toHaveBeenCalledWith("signal_get_account_settings");
+        await signalUpdateAccountSettings({ givenName: "Reyo", readReceipts: false });
+        expect(invoke).toHaveBeenCalledWith("signal_update_account_settings", {
+            update: {
+                givenName: "Reyo",
+                familyName: null,
+                about: null,
+                aboutEmoji: null,
+                removeAvatar: false,
+                readReceipts: false,
+                typingIndicators: null,
+                linkPreviews: null,
+                unidentifiedDeliveryIndicators: null,
+            },
+        });
+        await signalGenerateLinkPreview("https://signal.org");
+        expect(invoke).toHaveBeenCalledWith("signal_generate_link_preview", {
+            body: "https://signal.org",
+        });
+        await signalListStickerPacks();
+        expect(invoke).toHaveBeenCalledWith("signal_list_sticker_packs");
+        await signalGetStickerImage("id", "key", 1);
+        expect(invoke).toHaveBeenCalledWith("signal_get_sticker_image", {
+            packId: "id",
+            packKey: "key",
+            stickerId: 1,
+        });
+        await signalInstallStickerPack("id:key");
+        expect(invoke).toHaveBeenCalledWith("signal_install_sticker_pack", { input: "id:key" });
+        await signalRemoveStickerPack("id");
+        expect(invoke).toHaveBeenCalledWith("signal_remove_sticker_pack", { packId: "id" });
+        await signalSendSticker("contact:a", "id", "key", 2);
+        expect(invoke).toHaveBeenCalledWith("signal_send_sticker", {
+            threadId: "contact:a",
+            packId: "id",
+            packKey: "key",
+            stickerId: 2,
+        });
+        await signalSetChatTheme("contact:a", "emerald");
+        expect(invoke).toHaveBeenCalledWith("signal_set_chat_theme", {
+            threadId: "contact:a",
+            theme: "emerald",
+        });
+
+        const onPinned = vi.fn();
+        const onPoll = vi.fn();
+        const onSafety = vi.fn();
+        await onSignalPinnedUpdated(onPinned);
+        await onSignalPollUpdated(onPoll);
+        await onSignalSafetyChanged(onSafety);
+        listeners.get("signal_pinned_updated")?.({
+            payload: { thread_id: "contact:a", pinned_messages: [] },
+        });
+        listeners.get("signal_poll_updated")?.({
+            payload: {
+                thread_id: "group:g",
+                target_timestamp: 20,
+                poll: {
+                    question: "Lunch?",
+                    allow_multiple: false,
+                    closed: false,
+                    options: [],
+                    my_votes: [],
+                    total_voters: 0,
+                },
+            },
+        });
+        listeners.get("signal_safety_changed")?.({
+            payload: { thread_id: "contact:a", changed: true, is_verified: false },
+        });
+        expect(onPinned).toHaveBeenCalledTimes(1);
+        expect(onPoll).toHaveBeenCalledTimes(1);
+        expect(onSafety).toHaveBeenCalledTimes(1);
     });
 });

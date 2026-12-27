@@ -1,34 +1,26 @@
 use super::meta::build_push_service;
+use super::storage_sync::{
+    commit_storage_write, fetch_manifest, fetch_storage_auth, notify_storage_manifest_updated,
+    random_storage_id, random_uuid_v4_bytes, read_keyed_items, replace_storage_key,
+    StorageWritePlan, MAX_STORAGE_WRITE_RETRIES,
+};
 use super::types::{encode_hex, encode_thread_id, parse_thread_id, SignalChatFolder};
-use presage::libsignal_service::configuration::Endpoint;
-use presage::libsignal_service::content::{ContentBody, SyncMessage};
 use presage::libsignal_service::master_key::StorageServiceKey;
-use presage::libsignal_service::prelude::ProtobufMessage;
 use presage::libsignal_service::proto::chat_folder_record::FolderType;
 use presage::libsignal_service::proto::manifest_record::identifier::Type as ManifestIdType;
-use presage::libsignal_service::proto::sync_message::{
-    fetch_latest, Content as SyncContent, FetchLatest,
-};
 use presage::libsignal_service::proto::{
-    manifest_record, recipient, storage_record, ChatFolderRecord, ManifestRecord, ReadOperation,
-    Recipient, StorageItems, StorageManifest, StorageRecord, WriteOperation,
+    manifest_record, recipient, storage_record, ChatFolderRecord, ManifestRecord, Recipient,
+    StorageRecord,
 };
 use presage::libsignal_service::protocol::{Aci, ServiceId};
-use presage::libsignal_service::push_service::{HttpAuth, HttpAuthOverride, PushService};
 use presage::libsignal_service::zkgroup::GroupMasterKeyBytes;
-use presage::libsignal_service::StorageService;
 use presage::manager::Registered;
 use presage::store::{ContentsStore, StateStore, Thread};
 use presage::Manager as SignalManager;
 use presage_store_sqlite::SqliteStore;
-use rand::RngCore;
-use reqwest::Method;
-use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_FOLDER_NAME_CHARS: usize = 64;
-const MAX_STORAGE_WRITE_RETRIES: usize = 3;
 
 #[derive(Clone, Debug)]
 pub(crate) struct SaveFolderInput {
@@ -47,12 +39,6 @@ pub(crate) enum FolderMutation {
     Save(SaveFolderInput),
     Delete { id: String, now_ms: u64 },
     Reorder(Vec<String>),
-}
-
-#[derive(Debug, Deserialize)]
-struct StorageAuthResponse {
-    username: String,
-    password: String,
 }
 
 #[derive(Default)]
@@ -201,20 +187,6 @@ pub(crate) fn sort_folders(folders: &mut [SignalChatFolder]) {
     });
 }
 
-fn random_storage_id() -> Vec<u8> {
-    let mut key = vec![0u8; 16];
-    rand::rng().fill_bytes(&mut key);
-    key
-}
-
-fn random_uuid_v4_bytes() -> Vec<u8> {
-    let mut bytes = [0u8; 16];
-    rand::rng().fill_bytes(&mut bytes);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    bytes.to_vec()
-}
-
 fn encode_recipients(
     thread_ids: &[String],
     thread_to_e164: &HashMap<String, String>,
@@ -248,18 +220,17 @@ fn plan_folder_mutation(
     let mut inserted_records: Vec<(Vec<u8>, ChatFolderRecord)> = Vec::new();
     let mut deleted_keys: Vec<Vec<u8>> = Vec::new();
 
-    let replace_storage_key = |identifiers: &mut Vec<manifest_record::Identifier>,
-                               deleted_keys: &mut Vec<Vec<u8>>,
-                               old_key: Option<&[u8]>,
-                               new_key: Vec<u8>| {
-        if let Some(old) = old_key {
-            identifiers.retain(|ident| ident.raw.as_slice() != old);
-            deleted_keys.push(old.to_vec());
-        }
-        identifiers.push(manifest_record::Identifier {
-            raw: new_key,
-            r#type: ManifestIdType::ChatFolder as i32,
-        });
+    let replace_folder_key = |identifiers: &mut Vec<manifest_record::Identifier>,
+                              deleted_keys: &mut Vec<Vec<u8>>,
+                              old_key: Option<&[u8]>,
+                              new_key: Vec<u8>| {
+        replace_storage_key(
+            identifiers,
+            deleted_keys,
+            old_key,
+            new_key,
+            ManifestIdType::ChatFolder,
+        );
     };
 
     match mutation {
@@ -301,7 +272,7 @@ fn plan_folder_mutation(
                 rec.deleted_at_timestamp_ms = 0;
 
                 let new_key = next_storage_id();
-                replace_storage_key(
+                replace_folder_key(
                     &mut identifiers,
                     &mut deleted_keys,
                     Some(&old_key),
@@ -330,7 +301,7 @@ fn plan_folder_mutation(
                         excluded_recipients: Vec::new(),
                         deleted_at_timestamp_ms: 0,
                     };
-                    replace_storage_key(&mut identifiers, &mut deleted_keys, None, all_key.clone());
+                    replace_folder_key(&mut identifiers, &mut deleted_keys, None, all_key.clone());
                     folder_entries.push((all_key.clone(), all_rec.clone()));
                     inserted_records.push((all_key, all_rec));
                 }
@@ -358,7 +329,7 @@ fn plan_folder_mutation(
                     excluded_recipients: excluded,
                     deleted_at_timestamp_ms: 0,
                 };
-                replace_storage_key(&mut identifiers, &mut deleted_keys, None, new_key.clone());
+                replace_folder_key(&mut identifiers, &mut deleted_keys, None, new_key.clone());
                 folder_entries.push((new_key.clone(), new_rec.clone()));
                 inserted_records.push((new_key, new_rec));
             }
@@ -382,7 +353,7 @@ fn plan_folder_mutation(
             rec.excluded_recipients.clear();
 
             let new_key = next_storage_id();
-            replace_storage_key(
+            replace_folder_key(
                 &mut identifiers,
                 &mut deleted_keys,
                 Some(&old_key),
@@ -435,7 +406,7 @@ fn plan_folder_mutation(
                 let (old_key, mut rec) = folder_entries[idx].clone();
                 rec.position = target_pos;
                 let new_key = next_storage_id();
-                replace_storage_key(
+                replace_folder_key(
                     &mut identifiers,
                     &mut deleted_keys,
                     Some(&old_key),
@@ -468,106 +439,6 @@ fn plan_folder_mutation(
     })
 }
 
-async fn fetch_storage_auth(push_service: &PushService) -> Result<HttpAuth, String> {
-    let resp: StorageAuthResponse = push_service
-        .request(
-            Method::GET,
-            Endpoint::service("/v1/storage/auth"),
-            HttpAuthOverride::NoOverride,
-        )
-        .map_err(|e| format!("Unable to build Signal storage auth request: {e}"))?
-        .send()
-        .await
-        .map_err(|e| format!("Unable to contact Signal storage auth: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("Signal storage auth rejected: {e}"))?
-        .json()
-        .await
-        .map_err(|e| format!("Invalid Signal storage auth response: {e}"))?;
-    Ok(HttpAuth {
-        username: resp.username,
-        password: resp.password,
-    })
-}
-
-async fn fetch_manifest(
-    push_service: &PushService,
-    auth: &HttpAuth,
-    storage_key: &StorageServiceKey,
-) -> Result<ManifestRecord, String> {
-    let bytes = push_service
-        .request(
-            Method::GET,
-            Endpoint::storage("/v1/storage/manifest"),
-            HttpAuthOverride::Identified(auth.clone()),
-        )
-        .map_err(|e| format!("Unable to build Signal storage manifest request: {e}"))?
-        .send()
-        .await
-        .map_err(|e| format!("Unable to fetch Signal storage manifest: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("Signal storage manifest error: {e}"))?
-        .bytes()
-        .await
-        .map_err(|e| format!("Unable to read Signal storage manifest body: {e}"))?;
-    let raw = StorageManifest::decode(bytes.as_ref())
-        .map_err(|e| format!("Invalid Signal storage manifest protobuf: {e}"))?;
-    StorageService::decrypt_manifest(storage_key, &raw)
-        .map_err(|e| format!("Unable to decrypt Signal storage manifest: {e}"))
-}
-
-async fn read_keyed_chat_folders(
-    push_service: &PushService,
-    auth: &HttpAuth,
-    storage_key: &StorageServiceKey,
-    manifest: &ManifestRecord,
-) -> Result<Vec<(Vec<u8>, ChatFolderRecord)>, String> {
-    let keys: Vec<Vec<u8>> = manifest
-        .identifiers
-        .iter()
-        .filter(|id| id.r#type() == ManifestIdType::ChatFolder)
-        .map(|id| id.raw.clone())
-        .collect();
-    if keys.is_empty() {
-        return Ok(Vec::new());
-    }
-    let ikm = (!manifest.record_ikm.is_empty()).then_some(manifest.record_ikm.as_slice());
-    let mut out = Vec::new();
-    for chunk in keys.chunks(100) {
-        let body = ReadOperation {
-            read_key: chunk.to_vec(),
-        };
-        let bytes = push_service
-            .request(
-                Method::PUT,
-                Endpoint::storage("/v1/storage/read"),
-                HttpAuthOverride::Identified(auth.clone()),
-            )
-            .map_err(|e| format!("Unable to build Signal storage read request: {e}"))?
-            .header("Content-Type", "application/x-protobuf")
-            .body(body.encode_to_vec())
-            .send()
-            .await
-            .map_err(|e| format!("Unable to read Signal chat folders: {e}"))?
-            .error_for_status()
-            .map_err(|e| format!("Signal storage read error: {e}"))?
-            .bytes()
-            .await
-            .map_err(|e| format!("Unable to read Signal storage items body: {e}"))?;
-        let items = StorageItems::decode(bytes.as_ref())
-            .map_err(|e| format!("Invalid Signal storage items protobuf: {e}"))?;
-        for item in items.items {
-            if let Ok(StorageRecord {
-                record: Some(storage_record::Record::ChatFolder(folder)),
-            }) = StorageService::decrypt_item(storage_key, &item, ikm)
-            {
-                out.push((item.key, folder));
-            }
-        }
-    }
-    Ok(out)
-}
-
 pub(crate) async fn mutate_storage_folders(
     manager: &mut SignalManager<SqliteStore, Registered>,
     mutation: FolderMutation,
@@ -589,8 +460,21 @@ pub(crate) async fn mutate_storage_folders(
 
     for attempt in 0..MAX_STORAGE_WRITE_RETRIES {
         let manifest = fetch_manifest(&push_service, &auth, &storage_key).await?;
-        let existing_items =
-            read_keyed_chat_folders(&push_service, &auth, &storage_key, &manifest).await?;
+        let raw_items = read_keyed_items(
+            &push_service,
+            &auth,
+            &storage_key,
+            &manifest,
+            &[ManifestIdType::ChatFolder],
+        )
+        .await?;
+        let existing_items: Vec<(Vec<u8>, ChatFolderRecord)> = raw_items
+            .into_iter()
+            .filter_map(|(k, rec)| match rec.record {
+                Some(storage_record::Record::ChatFolder(folder)) => Some((k, folder)),
+                _ => None,
+            })
+            .collect();
 
         let planned = plan_folder_mutation(
             &manifest,
@@ -606,65 +490,30 @@ pub(crate) async fn mutate_storage_folders(
             return Ok(planned.active_folders);
         }
 
-        let ikm = (!planned.new_manifest.record_ikm.is_empty())
-            .then_some(planned.new_manifest.record_ikm.as_slice());
-        let insert_item = planned
-            .inserted_records
-            .into_iter()
-            .map(|(raw_key, folder)| {
-                let record = StorageRecord {
-                    record: Some(storage_record::Record::ChatFolder(folder)),
-                };
-                StorageService::encrypt_item(&storage_key, raw_key, &record, ikm)
-            })
-            .collect();
-        let encrypted_manifest =
-            StorageService::encrypt_manifest(&storage_key, &planned.new_manifest);
-        let write_op = WriteOperation {
-            manifest: Some(encrypted_manifest),
-            insert_item,
-            delete_key: planned.deleted_keys,
-            clear_all: false,
+        let write_plan = StorageWritePlan {
+            new_manifest: planned.new_manifest,
+            inserted_items: planned
+                .inserted_records
+                .into_iter()
+                .map(|(k, folder)| {
+                    (
+                        k,
+                        StorageRecord {
+                            record: Some(storage_record::Record::ChatFolder(folder)),
+                        },
+                    )
+                })
+                .collect(),
+            deleted_keys: planned.deleted_keys,
         };
 
-        let response = push_service
-            .request(
-                Method::PUT,
-                Endpoint::storage("/v1/storage"),
-                HttpAuthOverride::Identified(auth.clone()),
-            )
-            .map_err(|e| format!("Unable to build Signal storage write request: {e}"))?
-            .header("Content-Type", "application/x-protobuf")
-            .body(write_op.encode_to_vec())
-            .send()
-            .await
-            .map_err(|e| format!("Unable to save Signal chat folder to storage service: {e}"))?;
-
-        let status = response.status().as_u16();
-        if status == 409 && attempt + 1 < MAX_STORAGE_WRITE_RETRIES {
-            continue;
+        if commit_storage_write(&push_service, &auth, &storage_key, write_plan).await? {
+            notify_storage_manifest_updated(manager).await;
+            return Ok(planned.active_folders);
         }
-        if !(200..300).contains(&status) {
-            return Err(format!(
-                "Signal Storage Service rejected folder update (HTTP {status})"
-            ));
+        if attempt + 1 >= MAX_STORAGE_WRITE_RETRIES {
+            break;
         }
-
-        // Notify phone and other linked devices to pull the updated Storage Manifest immediately.
-        let own_aci: ServiceId = manager.registration_data().service_ids.aci().into();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let sync_msg = ContentBody::SynchronizeMessage(SyncMessage {
-            content: Some(SyncContent::FetchLatest(FetchLatest {
-                r#type: Some(fetch_latest::Type::StorageManifest as i32),
-            })),
-            ..Default::default()
-        });
-        let _ = manager.send_message(own_aci, sync_msg, now).await;
-
-        return Ok(planned.active_folders);
     }
 
     Err("Unable to save Signal chat folder after concurrent storage updates; please retry".into())

@@ -1,28 +1,45 @@
 <script lang="ts">
     import { onDestroy, onMount, tick } from "svelte";
     import type { UnlistenFn } from "@tauri-apps/api/event";
-    import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
+    import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
     import { openExternalUrl } from "../../lib/api";
+    import SignalEmojiPicker from "./SignalEmojiPicker.svelte";
     import SignalFolderModal from "./SignalFolderModal.svelte";
     import SignalForwardModal from "./SignalForwardModal.svelte";
     import SignalGifPicker from "./SignalGifPicker.svelte";
     import SignalGroupModal from "./SignalGroupModal.svelte";
+    import SignalInfoModal from "./SignalInfoModal.svelte";
+    import SignalMediaGalleryModal from "./SignalMediaGalleryModal.svelte";
     import SignalMessageBody from "./SignalMessageBody.svelte";
+    import SignalMessageInfoModal from "./SignalMessageInfoModal.svelte";
+    import SignalNewChatModal from "./SignalNewChatModal.svelte";
+    import SignalPollModal from "./SignalPollModal.svelte";
+    import SignalSettingsModal from "./SignalSettingsModal.svelte";
+    import SignalStickerPicker from "./SignalStickerPicker.svelte";
+    import SignalVoicePlayer from "./SignalVoicePlayer.svelte";
+    import { matchShortcodeAtCursor, searchEmojis, type EmojiEntry } from "./emojiData";
     import {
         onSignalFoldersUpdated,
         onSignalLinkingUri,
         onSignalMessageDeleted,
         onSignalMessageEdited,
         onSignalMessageReceived,
+        onSignalPinnedUpdated,
+        onSignalPollUpdated,
         onSignalReactionUpdated,
         onSignalReceiptUpdated,
+        onSignalSafetyChanged,
         onSignalStatusChanged,
         onSignalSyncProgress,
         onSignalThreadsUpdated,
         onSignalTypingUpdated,
+        signalClearConversation,
+        signalCreatePoll,
         signalDeleteMessage,
+        signalDismissSafetyChange,
         signalEditMessage,
         signalForwardMessage,
+        signalGenerateLinkPreview,
         signalGetAttachment,
         signalGetAvatar,
         signalGetGroupInfo,
@@ -33,40 +50,55 @@
         signalListThreads,
         signalMarkRead,
         signalMarkViewOnceViewed,
+        signalPinMessage,
+        signalRespondMessageRequest,
+        signalSaveAttachmentFile,
         signalSaveFolder,
         signalSearchMessages,
         signalSendAttachment,
         signalSendGif,
         signalSendMessage,
         signalSendReaction,
+        signalSendSticker,
         signalSendTyping,
         signalSetExpireTimer,
         signalSetUnread,
         signalStartLinking,
         signalSyncContacts,
+        signalTerminatePoll,
         signalUnlink,
+        signalUnpinMessage,
         signalUpdateThreadState,
+        signalVotePoll,
         type SignalAttachment,
         type SignalChatFolder,
         type SignalConnectionStatus,
         type SignalGifItem,
         type SignalGroupInfo,
         type SignalGroupMember,
+        type SignalLinkPreview,
         type SignalMessage,
         type SignalSearchResult,
+        type SignalTextStyle,
         type SignalThreadSummary,
     } from "./signalApi";
     import {
+        adjustRangesForEdit,
         countFolderUnread,
-        encodeMentionsForSend,
+        encodeBodyRangesForSend,
+        extractFirstUrl,
         formatDateSeparator,
         formatDuration,
         formatExpireTimer,
+        formatMuteRemaining,
+        getChatTheme,
         isSameCalendarDay,
         isThreadInFolderMembership,
         threadMatchesFolder,
+        toggleStyleRange,
         toggleThreadInFolderParams,
         type DraftMention,
+        type DraftStyleRange,
     } from "./signalFormat";
 
     interface Props {
@@ -93,6 +125,7 @@
         isVideo: boolean;
         isGif: boolean;
         viewOnce?: { threadId: string; timestamp: number };
+        meta?: { threadId: string; timestamp: number; attachmentIndex: number; fileName: string | null };
     }
 
     interface ReplyTarget {
@@ -184,7 +217,36 @@
     let chatMenuOpen = $state(false);
     let groupModalMode = $state<"create" | "manage" | null>(null);
     let forwardTarget = $state<SignalMessage | null>(null);
+    let forwardTargets = $state<SignalMessage[] | null>(null);
     let forwardingBusy = $state(false);
+
+    // Signal 1.5.0 modals, pickers, banners, formatting & multi-select
+    let searchInputEl = $state<HTMLInputElement | null>(null);
+    let showNewChatModal = $state(false);
+    let showSettingsModal = $state(false);
+    let showInfoModal = $state(false);
+    let showMediaGallery = $state(false);
+    let showPollModal = $state(false);
+    let pollBusy = $state(false);
+    let messageInfoTimestamp = $state<number | null>(null);
+    let showEmojiPicker = $state(false);
+    let showStickerPicker = $state(false);
+    let reactionEmojiPickerMsgId = $state<string | null>(null);
+    let pinnedBannerIdx = $state(0);
+
+    let draftStyleRanges = $state<DraftStyleRange[]>([]);
+    let draftPrevText = "";
+    let shortcodeStart = $state(-1);
+    let shortcodeMatches = $state<EmojiEntry[]>([]);
+    let shortcodeActiveIdx = $state(0);
+
+    let draftLinkPreview = $state<SignalLinkPreview | null>(null);
+    let draftLinkPreviewUrl = $state<string | null>(null);
+    let draftLinkPreviewDismissed = $state(false);
+    let linkPreviewTimer: ReturnType<typeof setTimeout> | null = null;
+
+    let selectMode = $state(false);
+    let selectedTimestamps = $state<number[]>([]);
 
     let draft = $state("");
     let draftsByThread: Record<string, string> = {};
@@ -346,6 +408,20 @@
 
     const selectedThread = $derived(
         threads.find((thread) => thread.thread_id === selectedThreadId) ?? null,
+    );
+    const activeTheme = $derived(getChatTheme(selectedThread?.chat_theme));
+    const activePinnedList = $derived(selectedThread?.pinned_messages ?? []);
+    const activePinnedBanner = $derived(
+        activePinnedList.length > 0
+            ? activePinnedList[pinnedBannerIdx % activePinnedList.length]
+            : null,
+    );
+    const activeMuteLabel = $derived(formatMuteRemaining(selectedThread?.muted_until));
+    const selectedMessages = $derived(
+        messages.filter((m) => selectedTimestamps.includes(m.timestamp) && !m.is_deleted),
+    );
+    const selectedAllOutgoing = $derived(
+        selectedMessages.length > 0 && selectedMessages.every((m) => m.is_outgoing),
     );
 
     const qrDataUri = $derived(
@@ -817,6 +893,25 @@
         inChatResults = [];
         customReactionInput = "";
         gifPickerOpen = false;
+        showEmojiPicker = false;
+        showStickerPicker = false;
+        reactionEmojiPickerMsgId = null;
+        pinnedBannerIdx = 0;
+        draftPrevText = draft;
+        draftStyleRanges = [];
+        shortcodeStart = -1;
+        shortcodeMatches = [];
+        shortcodeActiveIdx = 0;
+        draftLinkPreview = null;
+        draftLinkPreviewUrl = null;
+        draftLinkPreviewDismissed = false;
+        if (linkPreviewTimer) clearTimeout(linkPreviewTimer);
+        selectMode = false;
+        selectedTimestamps = [];
+        messageInfoTimestamp = null;
+        showMediaGallery = false;
+        showInfoModal = false;
+        showPollModal = false;
         mediaQueue.length = 0;
         attachmentQueued.clear();
         actionError = null;
@@ -875,6 +970,7 @@
         pinned?: boolean;
         archived?: boolean;
         muted?: boolean;
+        mutedUntil?: number;
         blocked?: boolean;
     }) {
         if (!selectedThread) return;
@@ -884,17 +980,30 @@
         try {
             await signalUpdateThreadState({ threadId, ...patch });
             threads = sortThreads(
-                threads.map((t) =>
-                    t.thread_id === threadId
-                        ? {
-                              ...t,
-                              is_pinned: patch.pinned ?? t.is_pinned,
-                              is_archived: patch.archived ?? t.is_archived,
-                              is_muted: patch.muted ?? t.is_muted,
-                              is_blocked: patch.blocked ?? t.is_blocked,
-                          }
-                        : t,
-                ),
+                threads.map((t) => {
+                    if (t.thread_id !== threadId) return t;
+                    const nextMutedUntil =
+                        patch.mutedUntil !== undefined
+                            ? patch.mutedUntil > 0
+                                ? patch.mutedUntil
+                                : null
+                            : patch.muted !== undefined
+                              ? patch.muted
+                                  ? Number.MAX_SAFE_INTEGER
+                                  : null
+                              : t.muted_until;
+                    return {
+                        ...t,
+                        is_pinned: patch.pinned ?? t.is_pinned,
+                        is_archived: patch.archived ?? t.is_archived,
+                        is_muted:
+                            patch.mutedUntil !== undefined
+                                ? patch.mutedUntil > 0
+                                : (patch.muted ?? t.is_muted),
+                        muted_until: nextMutedUntil,
+                        is_blocked: patch.blocked ?? t.is_blocked,
+                    };
+                }),
             );
             flashHeaderSaved();
         } catch (err) {
@@ -1456,31 +1565,45 @@
     }
 
     async function handleForwardToThread(toThreadId: string) {
-        const source = forwardTarget;
-        if (!source || forwardingBusy) return;
+        const sources = forwardTargets && forwardTargets.length > 0
+            ? forwardTargets
+            : forwardTarget
+              ? [forwardTarget]
+              : [];
+        if (sources.length === 0 || forwardingBusy) return;
         forwardingBusy = true;
         actionError = null;
         try {
-            const sent = await signalForwardMessage(source.thread_id, source.timestamp, toThreadId);
-            forwardTarget = null;
-            if (selectedThreadId === toThreadId && !messages.some((m) => m.id === sent.id)) {
-                messages = [...messages, sent];
-                ensureMediaAttachments([sent]);
-                await scrollToBottom();
+            let lastSent: SignalMessage | null = null;
+            for (const source of sources) {
+                const sent = await signalForwardMessage(source.thread_id, source.timestamp, toThreadId);
+                lastSent = sent;
+                if (selectedThreadId === toThreadId && !messages.some((m) => m.id === sent.id)) {
+                    messages = [...messages, sent];
+                    ensureMediaAttachments([sent]);
+                }
             }
-            const preview = previewLabelForMessage(sent);
-            threads = sortThreads(
-                threads.map((t) =>
-                    t.thread_id === toThreadId
-                        ? {
-                              ...t,
-                              is_archived: false,
-                              last_message: preview,
-                              last_timestamp: sent.timestamp,
-                          }
-                        : t,
-                ),
-            );
+            forwardTarget = null;
+            forwardTargets = null;
+            exitSelectMode();
+            if (lastSent) {
+                if (selectedThreadId === toThreadId) {
+                    await scrollToBottom();
+                }
+                const preview = previewLabelForMessage(lastSent);
+                threads = sortThreads(
+                    threads.map((t) =>
+                        t.thread_id === toThreadId
+                            ? {
+                                  ...t,
+                                  is_archived: false,
+                                  last_message: preview,
+                                  last_timestamp: lastSent!.timestamp,
+                              }
+                            : t,
+                    ),
+                );
+            }
             flashHeaderSaved();
         } catch (err) {
             actionError = `${err}`;
@@ -1551,13 +1674,112 @@
         });
     }
 
+    function updateShortcodeState() {
+        const cursor = composerEl?.selectionStart ?? draft.length;
+        const match = matchShortcodeAtCursor(draft, cursor);
+        if (!match) {
+            shortcodeStart = -1;
+            shortcodeMatches = [];
+            return;
+        }
+        const hits = searchEmojis(match.query, undefined, 8);
+        if (hits.length === 0) {
+            shortcodeStart = -1;
+            shortcodeMatches = [];
+            return;
+        }
+        shortcodeStart = match.start;
+        shortcodeMatches = hits;
+        shortcodeActiveIdx = 0;
+    }
+
+    function insertShortcode(entry: EmojiEntry) {
+        const cursor = composerEl?.selectionStart ?? draft.length;
+        if (shortcodeStart < 0) return;
+        const before = draft.slice(0, shortcodeStart);
+        const after = draft.slice(cursor);
+        const nextText = `${before}${entry.char} ${after}`;
+        draftStyleRanges = adjustRangesForEdit(draftStyleRanges, draft, nextText);
+        draft = nextText;
+        draftPrevText = nextText;
+        shortcodeStart = -1;
+        shortcodeMatches = [];
+        const nextPos = before.length + entry.char.length + 1;
+        void tick().then(() => {
+            composerEl?.focus();
+            composerEl?.setSelectionRange(nextPos, nextPos);
+        });
+    }
+
+    function insertEmoji(char: string) {
+        const start = composerEl?.selectionStart ?? draft.length;
+        const end = composerEl?.selectionEnd ?? start;
+        const nextText = `${draft.slice(0, start)}${char}${draft.slice(end)}`;
+        draftStyleRanges = adjustRangesForEdit(draftStyleRanges, draft, nextText);
+        draft = nextText;
+        draftPrevText = nextText;
+        showEmojiPicker = false;
+        const nextPos = start + char.length;
+        void tick().then(() => {
+            composerEl?.focus();
+            composerEl?.setSelectionRange(nextPos, nextPos);
+        });
+    }
+
+    function applyComposerStyle(style: SignalTextStyle) {
+        if (!composerEl) return;
+        const start = composerEl.selectionStart;
+        const end = composerEl.selectionEnd;
+        if (end <= start) return;
+        draftStyleRanges = toggleStyleRange(draftStyleRanges, start, end, style);
+        void tick().then(() => {
+            composerEl?.focus();
+            composerEl?.setSelectionRange(start, end);
+        });
+    }
+
+    function scheduleDraftLinkPreview(text: string) {
+        if (linkPreviewTimer) clearTimeout(linkPreviewTimer);
+        if (editTarget || pendingAttachments.length > 0) {
+            draftLinkPreview = null;
+            draftLinkPreviewUrl = null;
+            return;
+        }
+        const url = extractFirstUrl(text);
+        if (!url) {
+            draftLinkPreview = null;
+            draftLinkPreviewUrl = null;
+            draftLinkPreviewDismissed = false;
+            return;
+        }
+        if (url === draftLinkPreviewUrl) return;
+        draftLinkPreviewUrl = url;
+        draftLinkPreviewDismissed = false;
+        draftLinkPreview = null;
+        linkPreviewTimer = setTimeout(async () => {
+            try {
+                const preview = await signalGenerateLinkPreview(text);
+                if (draftLinkPreviewUrl === url && !draftLinkPreviewDismissed) {
+                    draftLinkPreview = preview;
+                }
+            } catch {
+                // Ignore preview fetch errors silently
+            }
+        }, 500);
+    }
+
     function handleComposerInput() {
+        draftStyleRanges = adjustRangesForEdit(draftStyleRanges, draftPrevText, draft);
+        draftPrevText = draft;
         updateMentionPopupState();
+        updateShortcodeState();
+        scheduleDraftLinkPreview(draft);
         notifyTypingActivity();
     }
 
     async function handleSend() {
         const threadId = selectedThreadId;
+        const rawDraft = draft;
         const rawBody = draft.trim();
         const currentEdit = editTarget;
 
@@ -1567,7 +1789,7 @@
             if (!rawBody) return;
             actionError = null;
             sending = true;
-            const encoded = encodeMentionsForSend(rawBody, draftMentions);
+            const encoded = encodeBodyRangesForSend(rawDraft, draftMentions, draftStyleRanges);
             try {
                 const edited = await signalEditMessage(
                     threadId,
@@ -1587,6 +1809,8 @@
                 );
                 editTarget = null;
                 draft = draftsByThread[threadId] ?? "";
+                draftPrevText = draft;
+                draftStyleRanges = [];
                 draftMentions = draftMentionsByThread[threadId] ?? [];
             } catch (err) {
                 actionError = `${err}`;
@@ -1600,12 +1824,16 @@
         const stagedViewOnce = sendAsViewOnce && canToggleViewOnce;
         const activeReply = replyTarget;
         const activeMentions = [...draftMentions];
+        const activeStyles = [...draftStyleRanges];
+        const skipPreview = draftLinkPreviewDismissed;
 
         if (!rawBody && staged.length === 0) return;
         actionError = null;
         sending = true;
         stopOutgoingTyping();
         draft = "";
+        draftPrevText = "";
+        draftStyleRanges = [];
         draftMentions = [];
         draftsByThread[threadId] = "";
         draftMentionsByThread[threadId] = [];
@@ -1614,8 +1842,15 @@
         pendingAttachments = [];
         sendAsViewOnce = false;
         mentionOpen = false;
+        shortcodeStart = -1;
+        shortcodeMatches = [];
+        showEmojiPicker = false;
+        showStickerPicker = false;
+        draftLinkPreview = null;
+        draftLinkPreviewUrl = null;
+        draftLinkPreviewDismissed = false;
 
-        const encoded = encodeMentionsForSend(rawBody, activeMentions);
+        const encoded = encodeBodyRangesForSend(rawDraft, activeMentions, activeStyles);
         const quotePayload = activeReply
             ? {
                   id: activeReply.id,
@@ -1645,6 +1880,7 @@
                     : await signalSendMessage(threadId, encoded.body, {
                           quote: quotePayload,
                           bodyRanges: encoded.bodyRanges,
+                          skipLinkPreview: skipPreview,
                       });
 
             if (staged.length > 0 && !stagedViewOnce) {
@@ -1732,6 +1968,58 @@
     }
 
     function onComposerKeydown(event: KeyboardEvent) {
+        if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+            const key = event.key.toLowerCase();
+            if (!event.shiftKey && key === "b") {
+                event.preventDefault();
+                applyComposerStyle("bold");
+                return;
+            }
+            if (!event.shiftKey && key === "i") {
+                event.preventDefault();
+                applyComposerStyle("italic");
+                return;
+            }
+            if (event.shiftKey && key === "x") {
+                event.preventDefault();
+                applyComposerStyle("strikethrough");
+                return;
+            }
+            if (event.shiftKey && key === "m") {
+                event.preventDefault();
+                applyComposerStyle("monospace");
+                return;
+            }
+            if (event.shiftKey && key === "p") {
+                event.preventDefault();
+                applyComposerStyle("spoiler");
+                return;
+            }
+        }
+        if (shortcodeMatches.length > 0 && shortcodeStart >= 0) {
+            if (event.key === "ArrowDown") {
+                event.preventDefault();
+                shortcodeActiveIdx = (shortcodeActiveIdx + 1) % shortcodeMatches.length;
+                return;
+            }
+            if (event.key === "ArrowUp") {
+                event.preventDefault();
+                shortcodeActiveIdx =
+                    (shortcodeActiveIdx - 1 + shortcodeMatches.length) % shortcodeMatches.length;
+                return;
+            }
+            if (event.key === "Enter" || event.key === "Tab") {
+                event.preventDefault();
+                insertShortcode(shortcodeMatches[shortcodeActiveIdx]);
+                return;
+            }
+            if (event.key === "Escape") {
+                event.preventDefault();
+                shortcodeStart = -1;
+                shortcodeMatches = [];
+                return;
+            }
+        }
         if (mentionOpen && mentionCandidates.length > 0) {
             if (event.key === "ArrowDown") {
                 event.preventDefault();
@@ -1755,6 +2043,16 @@
                 return;
             }
         }
+        if (event.key === "ArrowUp" && !draft && !editTarget && !replyTarget) {
+            const lastEditable = [...messages]
+                .reverse()
+                .find((m) => m.is_outgoing && !m.is_deleted && !m.is_view_once && !m.sticker && !!m.body);
+            if (lastEditable) {
+                event.preventDefault();
+                startEditMessage(lastEditable);
+                return;
+            }
+        }
         if (event.key === "Escape" && (editTarget || replyTarget)) {
             event.preventDefault();
             cancelEditOrReply();
@@ -1764,6 +2062,228 @@
             event.preventDefault();
             void handleSend();
         }
+    }
+
+    function handleGlobalKeydown(event: KeyboardEvent) {
+        if (!active || !showChat) return;
+        if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === "k") {
+            event.preventDefault();
+            searchInputEl?.focus();
+            searchInputEl?.select();
+        }
+    }
+
+    async function handlePinToggle(msg: SignalMessage) {
+        if (!selectedThreadId) return;
+        actionError = null;
+        try {
+            const updatedPins = msg.is_pinned
+                ? await signalUnpinMessage(selectedThreadId, msg.sender_id, msg.timestamp)
+                : await signalPinMessage(selectedThreadId, msg.sender_id, msg.timestamp, null);
+            const pinSet = new Set(updatedPins.map((p) => p.target_timestamp));
+            messages = messages.map((m) => ({ ...m, is_pinned: pinSet.has(m.timestamp) }));
+            threads = threads.map((t) =>
+                t.thread_id === selectedThreadId ? { ...t, pinned_messages: updatedPins } : t,
+            );
+            flashHeaderSaved();
+        } catch (err) {
+            actionError = `${err}`;
+        }
+    }
+
+    async function handleUnpinBannerItem(authorId: string, timestamp: number) {
+        if (!selectedThreadId) return;
+        try {
+            const updatedPins = await signalUnpinMessage(selectedThreadId, authorId, timestamp);
+            const pinSet = new Set(updatedPins.map((p) => p.target_timestamp));
+            messages = messages.map((m) => ({ ...m, is_pinned: pinSet.has(m.timestamp) }));
+            threads = threads.map((t) =>
+                t.thread_id === selectedThreadId ? { ...t, pinned_messages: updatedPins } : t,
+            );
+            pinnedBannerIdx = 0;
+        } catch (err) {
+            actionError = `${err}`;
+        }
+    }
+
+    async function handleCreatePollSubmit(
+        question: string,
+        options: string[],
+        allowMultiple: boolean,
+    ) {
+        if (!selectedThreadId) return;
+        pollBusy = true;
+        try {
+            const sent = await signalCreatePoll(selectedThreadId, question, options, allowMultiple);
+            if (!messages.some((m) => m.id === sent.id)) {
+                messages = [...messages, sent];
+            }
+            showPollModal = false;
+            await scrollToBottom();
+            flashHeaderSaved();
+        } finally {
+            pollBusy = false;
+        }
+    }
+
+    async function handleVotePollOption(msg: SignalMessage, optionIndex: number) {
+        if (!msg.poll || msg.poll.closed) return;
+        actionError = null;
+        const current = msg.poll.my_votes;
+        let nextVotes: number[];
+        if (msg.poll.allow_multiple) {
+            nextVotes = current.includes(optionIndex)
+                ? current.filter((i) => i !== optionIndex)
+                : [...current, optionIndex];
+        } else {
+            nextVotes = current.includes(optionIndex) ? [] : [optionIndex];
+        }
+        try {
+            const updated = await signalVotePoll(msg.thread_id, msg.sender_id, msg.timestamp, nextVotes);
+            messages = messages.map((m) => (m.timestamp === msg.timestamp ? { ...m, poll: updated } : m));
+        } catch (err) {
+            actionError = `${err}`;
+        }
+    }
+
+    async function handleClosePoll(msg: SignalMessage) {
+        if (!msg.poll || msg.poll.closed) return;
+        actionError = null;
+        try {
+            const updated = await signalTerminatePoll(msg.thread_id, msg.timestamp);
+            messages = messages.map((m) => (m.timestamp === msg.timestamp ? { ...m, poll: updated } : m));
+        } catch (err) {
+            actionError = `${err}`;
+        }
+    }
+
+    async function handleSendStickerItem(packId: string, packKey: string, stickerId: number) {
+        if (!selectedThreadId) return;
+        actionError = null;
+        const sent = await signalSendSticker(selectedThreadId, packId, packKey, stickerId);
+        if (!messages.some((m) => m.id === sent.id)) {
+            messages = [...messages, sent];
+            ensureMediaAttachments([sent]);
+        }
+        await scrollToBottom();
+    }
+
+    async function handleSaveAttachmentAs(
+        threadId: string,
+        timestamp: number,
+        attachmentIndex: number,
+        fileName: string | null,
+    ) {
+        try {
+            const dest = await saveFileDialog({
+                defaultPath: fileName || `signal-attachment-${timestamp}-${attachmentIndex}`,
+            });
+            if (!dest) return;
+            await signalSaveAttachmentFile(threadId, timestamp, attachmentIndex, dest);
+            flashHeaderSaved();
+        } catch (err) {
+            actionError = `${err}`;
+        }
+    }
+
+    async function handleCopyImageUrl(url: string) {
+        try {
+            const res = await fetch(url);
+            const blob = await res.blob();
+            let pngBlob = blob;
+            if (blob.type !== "image/png") {
+                const bitmap = await createImageBitmap(blob);
+                const canvas = document.createElement("canvas");
+                canvas.width = bitmap.width;
+                canvas.height = bitmap.height;
+                const ctx = canvas.getContext("2d");
+                if (!ctx) throw new Error("Unable to convert image to PNG");
+                ctx.drawImage(bitmap, 0, 0);
+                pngBlob = await new Promise<Blob>((resolve, reject) => {
+                    canvas.toBlob(
+                        (out) => (out ? resolve(out) : reject(new Error("Canvas export failed"))),
+                        "image/png",
+                    );
+                });
+            }
+            await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
+            flashHeaderSaved();
+        } catch (err) {
+            actionError = `Copy image failed: ${err}`;
+        }
+    }
+
+    async function handleRespondRequest(action: "accept" | "delete" | "block" | "block_and_delete") {
+        if (!selectedThreadId) return;
+        actionError = null;
+        try {
+            await signalRespondMessageRequest(selectedThreadId, action);
+            if (action === "delete" || action === "block_and_delete") {
+                messages = [];
+            }
+            await refreshThreads();
+            flashHeaderSaved();
+        } catch (err) {
+            actionError = `${err}`;
+        }
+    }
+
+    async function handleDismissSafetyBanner() {
+        if (!selectedThreadId) return;
+        try {
+            await signalDismissSafetyChange(selectedThreadId);
+            threads = threads.map((t) =>
+                t.thread_id === selectedThreadId ? { ...t, safety_number_changed: false } : t,
+            );
+        } catch (err) {
+            actionError = `${err}`;
+        }
+    }
+
+    async function handleClearCurrentChat() {
+        if (!selectedThreadId) return;
+        chatMenuOpen = false;
+        showInfoModal = true;
+    }
+
+    function toggleSelectMessage(timestamp: number) {
+        if (!selectMode) {
+            selectMode = true;
+            selectedTimestamps = [timestamp];
+            return;
+        }
+        if (selectedTimestamps.includes(timestamp)) {
+            const next = selectedTimestamps.filter((ts) => ts !== timestamp);
+            selectedTimestamps = next;
+            if (next.length === 0) selectMode = false;
+        } else {
+            selectedTimestamps = [...selectedTimestamps, timestamp];
+        }
+    }
+
+    function exitSelectMode() {
+        selectMode = false;
+        selectedTimestamps = [];
+    }
+
+    function openForwardSelected() {
+        if (selectedMessages.length === 0) return;
+        forwardTargets = [...selectedMessages];
+        forwardTarget = selectedMessages[0];
+    }
+
+    async function handleBulkDelete(forEveryone: boolean) {
+        if (!selectedThreadId || selectedMessages.length === 0) return;
+        const targets = [...selectedMessages];
+        exitSelectMode();
+        for (const msg of targets) {
+            await handleDeleteMessage(msg, forEveryone);
+        }
+    }
+
+    async function handleOpenLookupThread(threadId: string) {
+        await refreshThreads();
+        await selectThread(threadId);
     }
 
     function scheduleGlobalMessageSearch() {
@@ -1860,6 +2380,28 @@
             replyByThread = {};
             editTarget = null;
             gifPickerOpen = false;
+            showNewChatModal = false;
+            showSettingsModal = false;
+            showInfoModal = false;
+            showMediaGallery = false;
+            showPollModal = false;
+            messageInfoTimestamp = null;
+            showEmojiPicker = false;
+            showStickerPicker = false;
+            reactionEmojiPickerMsgId = null;
+            pinnedBannerIdx = 0;
+            draftStyleRanges = [];
+            draftPrevText = "";
+            shortcodeStart = -1;
+            shortcodeMatches = [];
+            shortcodeActiveIdx = 0;
+            draftLinkPreview = null;
+            draftLinkPreviewUrl = null;
+            draftLinkPreviewDismissed = false;
+            if (linkPreviewTimer) clearTimeout(linkPreviewTimer);
+            selectMode = false;
+            selectedTimestamps = [];
+            forwardTargets = null;
             reactionPickerMsgId = null;
             deleteMenuMsgId = null;
             customReactionInput = "";
@@ -1931,6 +2473,28 @@
                         clearPendingAttachments();
                         revokeAllObjectUrls();
                         gifPickerOpen = false;
+                        showNewChatModal = false;
+                        showSettingsModal = false;
+                        showInfoModal = false;
+                        showMediaGallery = false;
+                        showPollModal = false;
+                        messageInfoTimestamp = null;
+                        showEmojiPicker = false;
+                        showStickerPicker = false;
+                        reactionEmojiPickerMsgId = null;
+                        pinnedBannerIdx = 0;
+                        draftStyleRanges = [];
+                        draftPrevText = "";
+                        shortcodeStart = -1;
+                        shortcodeMatches = [];
+                        shortcodeActiveIdx = 0;
+                        draftLinkPreview = null;
+                        draftLinkPreviewUrl = null;
+                        draftLinkPreviewDismissed = false;
+                        if (linkPreviewTimer) clearTimeout(linkPreviewTimer);
+                        selectMode = false;
+                        selectedTimestamps = [];
+                        forwardTargets = null;
                         threads = [];
                         folders = [];
                         activeFolderId = null;
@@ -2036,6 +2600,41 @@
                 }),
             );
             unlisteners.push(
+                await onSignalPinnedUpdated((payload) => {
+                    threads = threads.map((t) =>
+                        t.thread_id === payload.thread_id
+                            ? { ...t, pinned_messages: payload.pinned_messages }
+                            : t,
+                    );
+                    if (selectedThreadId === payload.thread_id) {
+                        const pinSet = new Set(payload.pinned_messages.map((p) => p.target_timestamp));
+                        messages = messages.map((m) => ({ ...m, is_pinned: pinSet.has(m.timestamp) }));
+                    }
+                }),
+            );
+            unlisteners.push(
+                await onSignalPollUpdated((payload) => {
+                    if (selectedThreadId === payload.thread_id) {
+                        messages = messages.map((m) =>
+                            m.timestamp === payload.target_timestamp ? { ...m, poll: payload.poll } : m,
+                        );
+                    }
+                }),
+            );
+            unlisteners.push(
+                await onSignalSafetyChanged((payload) => {
+                    threads = threads.map((t) =>
+                        t.thread_id === payload.thread_id
+                            ? {
+                                  ...t,
+                                  safety_number_changed: payload.changed,
+                                  is_verified: payload.is_verified,
+                              }
+                            : t,
+                    );
+                }),
+            );
+            unlisteners.push(
                 await onSignalTypingUpdated((payload) => {
                     const timerKey = `${payload.thread_id}:${payload.sender_id}`;
                     const existing = typingExpiryTimers.get(timerKey);
@@ -2130,6 +2729,7 @@
         if (copiedTimer) clearTimeout(copiedTimer);
         if (globalSearchTimer) clearTimeout(globalSearchTimer);
         if (inChatSearchTimer) clearTimeout(inChatSearchTimer);
+        if (linkPreviewTimer) clearTimeout(linkPreviewTimer);
         for (const t of typingExpiryTimers.values()) clearTimeout(t);
         typingExpiryTimers.clear();
         avatarQueue.length = 0;
@@ -2140,6 +2740,8 @@
         }
     });
 </script>
+
+<svelte:window onkeydown={handleGlobalKeydown} />
 
 {#snippet avatarBadge(thread: SignalThreadSummary, small = false)}
     {@const avatarSrc = avatars[thread.thread_id]}
@@ -2186,7 +2788,12 @@
                             ⏱
                         </span>
                     {/if}
-                    {#if thread.is_group}
+                    {#if thread.is_verified}
+                        <span class="meta-icon verified-mark" title="Safety number verified">✓</span>
+                    {/if}
+                    {#if thread.is_message_request}
+                        <span class="group-pill req-pill">Request</span>
+                    {:else if thread.is_group}
                         <span class="group-pill">Group</span>
                     {/if}
                 </span>
@@ -2227,6 +2834,7 @@
                 disabled={!!reactionBusy[msg.id]}
                 onclick={() => {
                     deleteMenuMsgId = null;
+                    reactionEmojiPickerMsgId = null;
                     reactionPickerMsgId = reactionPickerMsgId === msg.id ? null : msg.id;
                     customReactionInput = "";
                 }}
@@ -2253,6 +2861,16 @@
                     ✎
                 </button>
             {/if}
+            <button
+                class="action-trigger"
+                class:open={msg.is_pinned}
+                type="button"
+                title={msg.is_pinned ? "Unpin message" : "Pin message"}
+                aria-label={msg.is_pinned ? "Unpin message" : "Pin message"}
+                onclick={() => void handlePinToggle(msg)}
+            >
+                📌
+            </button>
             {#if msg.body}
                 <button
                     class="action-trigger"
@@ -2271,11 +2889,41 @@
                 aria-label="Forward message"
                 onclick={() => {
                     reactionPickerMsgId = null;
+                    reactionEmojiPickerMsgId = null;
                     deleteMenuMsgId = null;
+                    forwardTargets = null;
                     forwardTarget = msg;
                 }}
             >
                 ↪
+            </button>
+            <button
+                class="action-trigger"
+                type="button"
+                title="Message info"
+                aria-label="Message info"
+                onclick={() => {
+                    reactionPickerMsgId = null;
+                    reactionEmojiPickerMsgId = null;
+                    deleteMenuMsgId = null;
+                    messageInfoTimestamp = msg.timestamp;
+                }}
+            >
+                ⓘ
+            </button>
+            <button
+                class="action-trigger"
+                type="button"
+                title="Select message"
+                aria-label="Select message"
+                onclick={() => {
+                    reactionPickerMsgId = null;
+                    reactionEmojiPickerMsgId = null;
+                    deleteMenuMsgId = null;
+                    toggleSelectMessage(msg.timestamp);
+                }}
+            >
+                ☑
             </button>
         {/if}
         <button
@@ -2287,6 +2935,7 @@
             disabled={!!deleteBusy[msg.id]}
             onclick={() => {
                 reactionPickerMsgId = null;
+                reactionEmojiPickerMsgId = null;
                 deleteMenuMsgId = deleteMenuMsgId === msg.id ? null : msg.id;
             }}
         >
@@ -2354,15 +3003,25 @@
             <aside class="thread-sidebar">
                 <div class="sidebar-top">
                     <input
+                        bind:this={searchInputEl}
                         class="search-input"
                         type="search"
                         bind:value={filterQuery}
                         oninput={scheduleGlobalMessageSearch}
                         placeholder={sidebarSearchMode === "messages"
                             ? "Search all messages…"
-                            : "Search chats & contacts…"}
+                            : "Search chats & contacts… (Ctrl+K)"}
                         aria-label="Search Signal conversations and messages"
                     />
+                    <button
+                        class="ghost-btn"
+                        type="button"
+                        title="New chat (@username or phone)"
+                        aria-label="New chat (@username or phone)"
+                        onclick={() => (showNewChatModal = true)}
+                    >
+                        ✎
+                    </button>
                     <button
                         class="ghost-btn"
                         type="button"
@@ -2389,6 +3048,15 @@
                         disabled={threadsLoading || syncingContacts}
                     >
                         {syncingContacts ? "…" : "↻"}
+                    </button>
+                    <button
+                        class="ghost-btn"
+                        type="button"
+                        title="Signal account & privacy settings"
+                        aria-label="Signal account & privacy settings"
+                        onclick={() => (showSettingsModal = true)}
+                    >
+                        ⚙
                     </button>
                 </div>
 
@@ -2583,6 +3251,8 @@
             <main
                 class="chat-main"
                 class:drag-over={dragActive}
+                class:custom-theme={activeTheme.id !== "default"}
+                style={`--sig-accent: ${activeTheme.accent}; --sig-bubble-out: ${activeTheme.bubble}; --sig-bubble-out-text: ${activeTheme.bubbleText}`}
                 ondragenter={handleDragEnter}
                 ondragover={handleDragOver}
                 ondragleave={handleDragLeave}
@@ -2596,6 +3266,12 @@
                         <div class="header-titles">
                             <div class="header-title-row">
                                 <h3>{selectedThread ? selectedThread.title : "Signal"}</h3>
+                                {#if selectedThread?.is_verified}
+                                    <span class="verified-pill" title="Safety number verified">✓ Verified</span>
+                                {/if}
+                                {#if selectedThread?.is_muted && activeMuteLabel}
+                                    <span class="mute-pill" title="Notifications muted">{activeMuteLabel}</span>
+                                {/if}
                                 {#if headerSavedBadge}
                                     <span class="saved-toast">Saved</span>
                                 {/if}
@@ -2625,6 +3301,26 @@
                                     {/each}
                                 </select>
                             </label>
+
+                            <button
+                                class="ghost-btn compact-icon"
+                                type="button"
+                                title="All media, files, and links"
+                                aria-label="All media, files, and links"
+                                onclick={() => (showMediaGallery = true)}
+                            >
+                                🖼
+                            </button>
+
+                            <button
+                                class="ghost-btn compact-icon"
+                                type="button"
+                                title="Conversation info, theme & safety number"
+                                aria-label="Conversation info, theme & safety number"
+                                onclick={() => (showInfoModal = true)}
+                            >
+                                ⓘ
+                            </button>
 
                             <button
                                 class="ghost-btn compact-icon"
@@ -2680,17 +3376,83 @@
                                         >
                                             {selectedThread.is_pinned ? "Unpin chat" : "Pin chat"}
                                         </button>
+                                        <div class="menu-divider"></div>
+                                        <div class="menu-section-label">Mute notifications</div>
+                                        {#if selectedThread.is_muted}
+                                            <button
+                                                class="menu-item"
+                                                type="button"
+                                                role="menuitem"
+                                                onclick={() =>
+                                                    void updateSelectedThreadFlag({
+                                                        muted: false,
+                                                        mutedUntil: 0,
+                                                    })}
+                                            >
+                                                Unmute notifications
+                                            </button>
+                                        {/if}
                                         <button
                                             class="menu-item"
                                             type="button"
                                             role="menuitem"
                                             onclick={() =>
                                                 void updateSelectedThreadFlag({
-                                                    muted: !selectedThread.is_muted,
+                                                    muted: true,
+                                                    mutedUntil: Date.now() + 3600_000,
                                                 })}
                                         >
-                                            {selectedThread.is_muted ? "Unmute notifications" : "Mute notifications"}
+                                            Mute 1 hour
                                         </button>
+                                        <button
+                                            class="menu-item"
+                                            type="button"
+                                            role="menuitem"
+                                            onclick={() =>
+                                                void updateSelectedThreadFlag({
+                                                    muted: true,
+                                                    mutedUntil: Date.now() + 28800_000,
+                                                })}
+                                        >
+                                            Mute 8 hours
+                                        </button>
+                                        <button
+                                            class="menu-item"
+                                            type="button"
+                                            role="menuitem"
+                                            onclick={() =>
+                                                void updateSelectedThreadFlag({
+                                                    muted: true,
+                                                    mutedUntil: Date.now() + 86400_000,
+                                                })}
+                                        >
+                                            Mute 1 day
+                                        </button>
+                                        <button
+                                            class="menu-item"
+                                            type="button"
+                                            role="menuitem"
+                                            onclick={() =>
+                                                void updateSelectedThreadFlag({
+                                                    muted: true,
+                                                    mutedUntil: Date.now() + 604800_000,
+                                                })}
+                                        >
+                                            Mute 1 week
+                                        </button>
+                                        <button
+                                            class="menu-item"
+                                            type="button"
+                                            role="menuitem"
+                                            onclick={() =>
+                                                void updateSelectedThreadFlag({
+                                                    muted: true,
+                                                    mutedUntil: -1,
+                                                })}
+                                        >
+                                            Mute always
+                                        </button>
+                                        <div class="menu-divider"></div>
                                         <button
                                             class="menu-item"
                                             type="button"
@@ -2745,8 +3507,16 @@
                                                     : "Manage folders…"}
                                             </button>
                                         {/if}
+                                        <div class="menu-divider"></div>
+                                        <button
+                                            class="menu-item danger"
+                                            type="button"
+                                            role="menuitem"
+                                            onclick={() => void handleClearCurrentChat()}
+                                        >
+                                            Clear conversation…
+                                        </button>
                                         {#if !selectedThread.is_note_to_self}
-                                            <div class="menu-divider"></div>
                                             <button
                                                 class="menu-item danger"
                                                 type="button"
@@ -2826,6 +3596,101 @@
                 {#if actionError}
                     <div class="banner-error">{actionError}</div>
                 {/if}
+                {#if activePinnedBanner}
+                    <div class="banner-pinned">
+                        <button
+                            class="pinned-jump"
+                            type="button"
+                            onclick={() => {
+                                const targetTs = activePinnedBanner.target_timestamp;
+                                void jumpToMessage(targetTs);
+                                if (activePinnedList.length > 1) {
+                                    pinnedBannerIdx = (pinnedBannerIdx + 1) % activePinnedList.length;
+                                }
+                            }}
+                        >
+                            <span class="pinned-icon" aria-hidden="true">📌</span>
+                            <span class="pinned-copy">
+                                <strong>{activePinnedBanner.sender_name}:</strong>
+                                {activePinnedBanner.preview_text || "Pinned message"}
+                            </span>
+                            {#if activePinnedList.length > 1}
+                                <span class="pinned-count">
+                                    {(pinnedBannerIdx % activePinnedList.length) + 1}/{activePinnedList.length}
+                                </span>
+                            {/if}
+                        </button>
+                        <button
+                            class="ghost-btn small"
+                            type="button"
+                            title="Unpin message"
+                            aria-label="Unpin message"
+                            onclick={() =>
+                                void handleUnpinBannerItem(
+                                    activePinnedBanner.target_author_id,
+                                    activePinnedBanner.target_timestamp,
+                                )}
+                        >
+                            ✕
+                        </button>
+                    </div>
+                {/if}
+                {#if selectedThread?.safety_number_changed}
+                    <div class="banner-safety">
+                        <span>⚠ Your safety number with {selectedThread.title} has changed.</span>
+                        <div class="banner-actions">
+                            <button
+                                class="secondary-btn compact"
+                                type="button"
+                                onclick={() => (showInfoModal = true)}
+                            >
+                                Verify
+                            </button>
+                            <button
+                                class="ghost-btn small"
+                                type="button"
+                                onclick={() => void handleDismissSafetyBanner()}
+                            >
+                                Dismiss
+                            </button>
+                        </div>
+                    </div>
+                {/if}
+                {#if selectedThread?.is_message_request}
+                    <div class="banner-request">
+                        <span>Message request from {selectedThread.title}</span>
+                        <div class="banner-actions">
+                            <button
+                                class="primary-btn compact-btn"
+                                type="button"
+                                onclick={() => void handleRespondRequest("accept")}
+                            >
+                                Accept
+                            </button>
+                            <button
+                                class="secondary-btn compact"
+                                type="button"
+                                onclick={() => void handleRespondRequest("delete")}
+                            >
+                                Delete
+                            </button>
+                            <button
+                                class="secondary-btn compact"
+                                type="button"
+                                onclick={() => void handleRespondRequest("block")}
+                            >
+                                Block
+                            </button>
+                            <button
+                                class="danger-btn compact-btn"
+                                type="button"
+                                onclick={() => void handleRespondRequest("block_and_delete")}
+                            >
+                                Block & Delete
+                            </button>
+                        </div>
+                    </div>
+                {/if}
                 {#if selectedThread?.is_blocked}
                     <div class="banner-blocked">
                         <span>This conversation is blocked.</span>
@@ -2871,8 +3736,18 @@
                                     class="msg-row"
                                     class:outgoing={msg.is_outgoing}
                                     class:jump-highlight={highlightedTs === msg.timestamp}
+                                    class:selected-row={selectMode && selectedTimestamps.includes(msg.timestamp)}
                                     data-msg-ts={msg.timestamp}
                                 >
+                                    {#if selectMode && !msg.is_deleted}
+                                        <input
+                                            class="msg-select-cb"
+                                            type="checkbox"
+                                            checked={selectedTimestamps.includes(msg.timestamp)}
+                                            aria-label="Select message"
+                                            onchange={() => toggleSelectMessage(msg.timestamp)}
+                                        />
+                                    {/if}
                                     <div class="msg-col">
                                         <div class="msg-line">
                                             {#if msg.is_outgoing}
@@ -2963,39 +3838,81 @@
                                                                                     ? "🎤 Voice message"
                                                                                     : `🎵 ${att.file_name || "Audio"}`}
                                                                             </span>
-                                                                            <button
-                                                                                class="ghost-btn small"
-                                                                                type="button"
-                                                                                title="Download audio"
-                                                                                onclick={() => downloadAttachmentFile(msg, att)}
-                                                                            >
-                                                                                ↓
-                                                                            </button>
+                                                                            <div class="att-actions">
+                                                                                <button
+                                                                                    class="ghost-btn small"
+                                                                                    type="button"
+                                                                                    title="Save As…"
+                                                                                    onclick={() =>
+                                                                                        void handleSaveAttachmentAs(
+                                                                                            msg.thread_id,
+                                                                                            msg.timestamp,
+                                                                                            att.index,
+                                                                                            att.file_name,
+                                                                                        )}
+                                                                                >
+                                                                                    Save
+                                                                                </button>
+                                                                                <button
+                                                                                    class="ghost-btn small"
+                                                                                    type="button"
+                                                                                    title="Download audio"
+                                                                                    onclick={() => downloadAttachmentFile(msg, att)}
+                                                                                >
+                                                                                    ↓
+                                                                                </button>
+                                                                            </div>
                                                                         </div>
-                                                                        <audio class="msg-audio" controls src={previewUri}></audio>
+                                                                        <SignalVoicePlayer
+                                                                            src={previewUri}
+                                                                            seed={msg.timestamp}
+                                                                            outgoing={msg.is_outgoing}
+                                                                        />
                                                                     </div>
                                                                 {:else if att.is_video && previewUri}
                                                                     {#if att.is_gif}
-                                                                        <button
-                                                                            class="image-preview-btn media-frame"
-                                                                            type="button"
-                                                                            onclick={() =>
-                                                                                (lightbox = {
-                                                                                    url: previewUri,
-                                                                                    isVideo: true,
-                                                                                    isGif: true,
-                                                                                })}
-                                                                        >
-                                                                            <video
-                                                                                class="msg-video"
-                                                                                src={previewUri}
-                                                                                autoplay
-                                                                                loop
-                                                                                muted
-                                                                                playsinline
-                                                                            ></video>
-                                                                            <span class="media-badge">GIF</span>
-                                                                        </button>
+                                                                        <div class="media-wrap">
+                                                                            <button
+                                                                                class="image-preview-btn media-frame"
+                                                                                type="button"
+                                                                                onclick={() =>
+                                                                                    (lightbox = {
+                                                                                        url: previewUri,
+                                                                                        isVideo: true,
+                                                                                        isGif: true,
+                                                                                        meta: {
+                                                                                            threadId: msg.thread_id,
+                                                                                            timestamp: msg.timestamp,
+                                                                                            attachmentIndex: att.index,
+                                                                                            fileName: att.file_name,
+                                                                                        },
+                                                                                    })}
+                                                                            >
+                                                                                <video
+                                                                                    class="msg-video"
+                                                                                    src={previewUri}
+                                                                                    autoplay
+                                                                                    loop
+                                                                                    muted
+                                                                                    playsinline
+                                                                                ></video>
+                                                                                <span class="media-badge">GIF</span>
+                                                                            </button>
+                                                                            <button
+                                                                                class="ghost-btn small media-overlay-btn"
+                                                                                type="button"
+                                                                                title="Save As…"
+                                                                                onclick={() =>
+                                                                                    void handleSaveAttachmentAs(
+                                                                                        msg.thread_id,
+                                                                                        msg.timestamp,
+                                                                                        att.index,
+                                                                                        att.file_name,
+                                                                                    )}
+                                                                            >
+                                                                                Save
+                                                                            </button>
+                                                                        </div>
                                                                     {:else}
                                                                         <div class="video-wrap">
                                                                             <!-- svelte-ignore a11y_media_has_caption -->
@@ -3006,79 +3923,191 @@
                                                                                 playsinline
                                                                                 preload="metadata"
                                                                             ></video>
-                                                                            <button
-                                                                                class="ghost-btn small video-dl-btn"
-                                                                                type="button"
-                                                                                title="Download video"
-                                                                                onclick={() => downloadAttachmentFile(msg, att)}
-                                                                            >
-                                                                                ↓
-                                                                            </button>
+                                                                            <div class="video-actions">
+                                                                                <button
+                                                                                    class="ghost-btn small video-dl-btn"
+                                                                                    type="button"
+                                                                                    title="Save As…"
+                                                                                    onclick={() =>
+                                                                                        void handleSaveAttachmentAs(
+                                                                                            msg.thread_id,
+                                                                                            msg.timestamp,
+                                                                                            att.index,
+                                                                                            att.file_name,
+                                                                                        )}
+                                                                                >
+                                                                                    Save
+                                                                                </button>
+                                                                                <button
+                                                                                    class="ghost-btn small video-dl-btn"
+                                                                                    type="button"
+                                                                                    title="Download video"
+                                                                                    onclick={() => downloadAttachmentFile(msg, att)}
+                                                                                >
+                                                                                    ↓
+                                                                                </button>
+                                                                            </div>
                                                                         </div>
                                                                     {/if}
                                                                 {:else if att.is_image && previewUri}
-                                                                    <button
-                                                                        class="image-preview-btn media-frame"
-                                                                        type="button"
-                                                                        onclick={() =>
-                                                                            (lightbox = {
-                                                                                url: previewUri,
-                                                                                isVideo: false,
-                                                                                isGif: att.is_gif,
-                                                                            })}
-                                                                    >
-                                                                        <img
-                                                                            class="msg-image"
-                                                                            src={previewUri}
-                                                                            alt={att.file_name || "Signal image attachment"}
-                                                                        />
-                                                                        {#if att.is_gif}
-                                                                            <span class="media-badge">GIF</span>
-                                                                        {/if}
-                                                                    </button>
+                                                                    <div class="media-wrap">
+                                                                        <button
+                                                                            class="image-preview-btn media-frame"
+                                                                            type="button"
+                                                                            onclick={() =>
+                                                                                (lightbox = {
+                                                                                    url: previewUri,
+                                                                                    isVideo: false,
+                                                                                    isGif: att.is_gif,
+                                                                                    meta: {
+                                                                                        threadId: msg.thread_id,
+                                                                                        timestamp: msg.timestamp,
+                                                                                        attachmentIndex: att.index,
+                                                                                        fileName: att.file_name,
+                                                                                    },
+                                                                                })}
+                                                                        >
+                                                                            <img
+                                                                                class="msg-image"
+                                                                                src={previewUri}
+                                                                                alt={att.file_name || "Signal image attachment"}
+                                                                            />
+                                                                            {#if att.is_gif}
+                                                                                <span class="media-badge">GIF</span>
+                                                                            {/if}
+                                                                        </button>
+                                                                        <div class="media-overlay-actions">
+                                                                            <button
+                                                                                class="ghost-btn small media-overlay-btn"
+                                                                                type="button"
+                                                                                title="Copy image"
+                                                                                onclick={() => void handleCopyImageUrl(previewUri)}
+                                                                            >
+                                                                                Copy
+                                                                            </button>
+                                                                            <button
+                                                                                class="ghost-btn small media-overlay-btn"
+                                                                                type="button"
+                                                                                title="Save As…"
+                                                                                onclick={() =>
+                                                                                    void handleSaveAttachmentAs(
+                                                                                        msg.thread_id,
+                                                                                        msg.timestamp,
+                                                                                        att.index,
+                                                                                        att.file_name,
+                                                                                    )}
+                                                                            >
+                                                                                Save
+                                                                            </button>
+                                                                        </div>
+                                                                    </div>
                                                                 {:else}
-                                                                    <button
-                                                                        class="file-card"
-                                                                        type="button"
-                                                                        disabled={isBusy}
-                                                                        onclick={() => openOrDownloadAttachment(msg, att)}
-                                                                    >
-                                                                        <span class="file-icon">
-                                                                            {att.is_voice_note
-                                                                                ? "🎤"
-                                                                                : att.is_audio
-                                                                                  ? "🎵"
-                                                                                  : att.is_gif || att.is_video
-                                                                                    ? "🎞"
-                                                                                    : att.is_image
-                                                                                      ? "🖼"
-                                                                                      : "📎"}
-                                                                        </span>
-                                                                        <span class="file-meta">
-                                                                            <span class="file-name">
-                                                                                {att.file_name ||
-                                                                                    (att.is_voice_note
-                                                                                        ? "Voice message"
-                                                                                        : att.is_gif
-                                                                                          ? "GIF"
-                                                                                          : att.content_type)}
+                                                                    <div class="file-card-wrap">
+                                                                        <button
+                                                                            class="file-card"
+                                                                            type="button"
+                                                                            disabled={isBusy}
+                                                                            onclick={() => openOrDownloadAttachment(msg, att)}
+                                                                        >
+                                                                            <span class="file-icon">
+                                                                                {att.is_voice_note
+                                                                                    ? "🎤"
+                                                                                    : att.is_audio
+                                                                                      ? "🎵"
+                                                                                      : att.is_gif || att.is_video
+                                                                                        ? "🎞"
+                                                                                        : att.is_image
+                                                                                          ? "🖼"
+                                                                                          : "📎"}
                                                                             </span>
-                                                                            <span class="file-size">
-                                                                                {#if isBusy}
-                                                                                    Loading…
-                                                                                {:else if att.size}
-                                                                                    {formatSize(att.size)}
-                                                                                {/if}
+                                                                            <span class="file-meta">
+                                                                                <span class="file-name">
+                                                                                    {att.file_name ||
+                                                                                        (att.is_voice_note
+                                                                                            ? "Voice message"
+                                                                                            : att.is_gif
+                                                                                              ? "GIF"
+                                                                                              : att.content_type)}
+                                                                                </span>
+                                                                                <span class="file-size">
+                                                                                    {#if isBusy}
+                                                                                        Loading…
+                                                                                    {:else if att.size}
+                                                                                        {formatSize(att.size)}
+                                                                                    {/if}
+                                                                                </span>
                                                                             </span>
-                                                                        </span>
-                                                                        <span class="file-dl">{isBusy ? "…" : "↓"}</span>
-                                                                    </button>
+                                                                            <span class="file-dl">{isBusy ? "…" : "↓"}</span>
+                                                                        </button>
+                                                                        <button
+                                                                            class="ghost-btn small"
+                                                                            type="button"
+                                                                            title="Save As…"
+                                                                            onclick={() =>
+                                                                                void handleSaveAttachmentAs(
+                                                                                    msg.thread_id,
+                                                                                    msg.timestamp,
+                                                                                    att.index,
+                                                                                    att.file_name,
+                                                                                )}
+                                                                        >
+                                                                            Save
+                                                                        </button>
+                                                                    </div>
                                                                 {/if}
                                                             {/each}
                                                         </div>
                                                     {/if}
 
-                                                    {#if msg.body}
+                                                    {#if msg.poll}
+                                                        {@const maxVotes = Math.max(
+                                                            1,
+                                                            ...msg.poll.options.map((o) => o.count),
+                                                        )}
+                                                        <div class="poll-card">
+                                                            <div class="poll-question">📊 {msg.poll.question}</div>
+                                                            <div class="poll-options">
+                                                                {#each msg.poll.options as opt (opt.index)}
+                                                                    {@const voted = msg.poll.my_votes.includes(opt.index)}
+                                                                    {@const pct = Math.round((opt.count / maxVotes) * 100)}
+                                                                    <button
+                                                                        class="poll-opt"
+                                                                        class:voted
+                                                                        type="button"
+                                                                        disabled={msg.poll.closed}
+                                                                        onclick={() => void handleVotePollOption(msg, opt.index)}
+                                                                    >
+                                                                        <span
+                                                                            class="poll-bar"
+                                                                            style:width={`${opt.count > 0 ? pct : 0}%`}
+                                                                        ></span>
+                                                                        <span class="poll-opt-label">
+                                                                            {voted ? "✓ " : ""}{opt.text}
+                                                                        </span>
+                                                                        <span class="poll-opt-count">{opt.count}</span>
+                                                                    </button>
+                                                                {/each}
+                                                            </div>
+                                                            <div class="poll-foot">
+                                                                <span>
+                                                                    {msg.poll.total_voters} voter{msg.poll.total_voters === 1 ? "" : "s"}
+                                                                    {msg.poll.allow_multiple ? " · Multiple" : ""}
+                                                                    {msg.poll.closed ? " · Closed" : ""}
+                                                                </span>
+                                                                {#if msg.is_outgoing && !msg.poll.closed}
+                                                                    <button
+                                                                        class="poll-close-btn"
+                                                                        type="button"
+                                                                        onclick={() => void handleClosePoll(msg)}
+                                                                    >
+                                                                        End poll
+                                                                    </button>
+                                                                {/if}
+                                                            </div>
+                                                        </div>
+                                                    {/if}
+
+                                                    {#if msg.body && !msg.poll}
                                                         <SignalMessageBody
                                                             body={msg.body}
                                                             bodyRanges={msg.body_ranges}
@@ -3114,6 +4143,9 @@
                                                     {/if}
 
                                                     <div class="msg-meta">
+                                                        {#if msg.is_pinned}
+                                                            <span class="msg-pin" title="Pinned message">📌</span>
+                                                        {/if}
                                                         {#if msg.expires_in_seconds > 0}
                                                             <span
                                                                 class="msg-timer"
@@ -3179,35 +4211,61 @@
                                         {/if}
 
                                         {#if reactionPickerMsgId === msg.id}
-                                            <div class="reaction-picker" role="toolbar" aria-label="Choose reaction">
-                                                {#each QUICK_REACTIONS as emoji (emoji)}
-                                                    {@const activeMine = msg.reactions.some(
-                                                        (r) => r.emoji === emoji && r.reacted_by_me,
-                                                    )}
+                                            <div class="reaction-picker-wrap">
+                                                <div class="reaction-picker" role="toolbar" aria-label="Choose reaction">
+                                                    {#each QUICK_REACTIONS as emoji (emoji)}
+                                                        {@const activeMine = msg.reactions.some(
+                                                            (r) => r.emoji === emoji && r.reacted_by_me,
+                                                        )}
+                                                        <button
+                                                            class="reaction-opt"
+                                                            class:mine={activeMine}
+                                                            type="button"
+                                                            onclick={() => handleToggleReaction(msg, emoji)}
+                                                        >
+                                                            {emoji}
+                                                        </button>
+                                                    {/each}
                                                     <button
                                                         class="reaction-opt"
-                                                        class:mine={activeMine}
+                                                        class:mine={reactionEmojiPickerMsgId === msg.id}
                                                         type="button"
-                                                        onclick={() => handleToggleReaction(msg, emoji)}
+                                                        title="All emojis"
+                                                        aria-label="All emojis"
+                                                        onclick={() =>
+                                                            (reactionEmojiPickerMsgId =
+                                                                reactionEmojiPickerMsgId === msg.id ? null : msg.id)}
                                                     >
-                                                        {emoji}
+                                                        ⋯
                                                     </button>
-                                                {/each}
-                                                <input
-                                                    class="reaction-custom-input"
-                                                    type="text"
-                                                    bind:value={customReactionInput}
-                                                    placeholder="+"
-                                                    title="Type or paste any emoji and press Enter"
-                                                    onkeydown={(e) => {
-                                                        if (e.key === "Enter") {
-                                                            e.preventDefault();
-                                                            submitCustomReaction(msg);
-                                                        } else if (e.key === "Escape") {
-                                                            reactionPickerMsgId = null;
-                                                        }
-                                                    }}
-                                                />
+                                                    <input
+                                                        class="reaction-custom-input"
+                                                        type="text"
+                                                        bind:value={customReactionInput}
+                                                        placeholder="+"
+                                                        title="Type or paste any emoji and press Enter"
+                                                        onkeydown={(e) => {
+                                                            if (e.key === "Enter") {
+                                                                e.preventDefault();
+                                                                submitCustomReaction(msg);
+                                                            } else if (e.key === "Escape") {
+                                                                reactionPickerMsgId = null;
+                                                                reactionEmojiPickerMsgId = null;
+                                                            }
+                                                        }}
+                                                    />
+                                                </div>
+                                                {#if reactionEmojiPickerMsgId === msg.id}
+                                                    <div class="reaction-emoji-popover">
+                                                        <SignalEmojiPicker
+                                                            onSelect={(emoji) => {
+                                                                reactionEmojiPickerMsgId = null;
+                                                                void handleToggleReaction(msg, emoji);
+                                                            }}
+                                                            onClose={() => (reactionEmojiPickerMsgId = null)}
+                                                        />
+                                                    </div>
+                                                {/if}
                                             </div>
                                         {/if}
 
@@ -3242,6 +4300,42 @@
                         </div>
                     {/if}
 
+                    {#if selectMode}
+                        <div class="multiselect-bar">
+                            <span class="multiselect-count">{selectedMessages.length} selected</span>
+                            <div class="multiselect-actions">
+                                <button
+                                    class="secondary-btn compact"
+                                    type="button"
+                                    disabled={selectedMessages.length === 0}
+                                    onclick={openForwardSelected}
+                                >
+                                    Forward
+                                </button>
+                                <button
+                                    class="secondary-btn compact"
+                                    type="button"
+                                    disabled={selectedMessages.length === 0}
+                                    onclick={() => void handleBulkDelete(false)}
+                                >
+                                    Delete for me
+                                </button>
+                                {#if selectedAllOutgoing}
+                                    <button
+                                        class="danger-btn compact-btn"
+                                        type="button"
+                                        onclick={() => void handleBulkDelete(true)}
+                                    >
+                                        Delete for everyone
+                                    </button>
+                                {/if}
+                                <button class="ghost-btn small" type="button" onclick={exitSelectMode}>
+                                    Cancel
+                                </button>
+                            </div>
+                        </div>
+                    {/if}
+
                     <div class="composer-wrap">
                         {#if activeTypersLabel}
                             <div class="typing-bar">{activeTypersLabel}</div>
@@ -3265,6 +4359,25 @@
                             </div>
                         {/if}
 
+                        {#if shortcodeMatches.length > 0 && shortcodeStart >= 0}
+                            <div class="shortcode-popover" role="listbox" aria-label="Emoji suggestions">
+                                {#each shortcodeMatches as entry, sIdx (entry.shortcode)}
+                                    <button
+                                        class="mention-opt"
+                                        class:active={sIdx === shortcodeActiveIdx}
+                                        type="button"
+                                        onmousedown={(e) => {
+                                            e.preventDefault();
+                                            insertShortcode(entry);
+                                        }}
+                                    >
+                                        <span class="sc-char">{entry.char}</span>
+                                        <span class="sc-name">:{entry.shortcode}:</span>
+                                    </button>
+                                {/each}
+                            </div>
+                        {/if}
+
                         {#if gifPickerOpen}
                             <SignalGifPicker
                                 disabled={sending}
@@ -3272,6 +4385,47 @@
                                 onPickLocalFile={() => void handlePickAttachment(true)}
                                 onClose={() => (gifPickerOpen = false)}
                             />
+                        {/if}
+
+                        {#if showEmojiPicker}
+                            <div class="composer-popover">
+                                <SignalEmojiPicker
+                                    onSelect={insertEmoji}
+                                    onClose={() => (showEmojiPicker = false)}
+                                />
+                            </div>
+                        {/if}
+
+                        {#if showStickerPicker}
+                            <div class="composer-popover">
+                                <SignalStickerPicker
+                                    onSend={handleSendStickerItem}
+                                    onClose={() => (showStickerPicker = false)}
+                                />
+                            </div>
+                        {/if}
+
+                        {#if draftLinkPreview && !draftLinkPreviewDismissed && !editTarget && pendingAttachments.length === 0}
+                            <div class="draft-preview-card">
+                                <div class="preview-copy">
+                                    {#if draftLinkPreview.title}
+                                        <div class="preview-title">{draftLinkPreview.title}</div>
+                                    {/if}
+                                    {#if draftLinkPreview.description}
+                                        <div class="preview-desc">{draftLinkPreview.description}</div>
+                                    {/if}
+                                    <div class="preview-url">{draftLinkPreview.url}</div>
+                                </div>
+                                <button
+                                    class="ghost-btn small"
+                                    type="button"
+                                    title="Remove link preview"
+                                    aria-label="Remove link preview"
+                                    onclick={() => (draftLinkPreviewDismissed = true)}
+                                >
+                                    ✕
+                                </button>
+                            </div>
                         {/if}
 
                         {#if editTarget}
@@ -3386,6 +4540,67 @@
                             </div>
                         {/if}
 
+                        {#if !recordingVoice}
+                            <div class="format-bar" role="toolbar" aria-label="Text formatting">
+                                <button
+                                    class="fmt-btn"
+                                    type="button"
+                                    title="Bold (Ctrl+B)"
+                                    onmousedown={(e) => e.preventDefault()}
+                                    onclick={() => applyComposerStyle("bold")}
+                                >
+                                    <strong>B</strong>
+                                </button>
+                                <button
+                                    class="fmt-btn"
+                                    type="button"
+                                    title="Italic (Ctrl+I)"
+                                    onmousedown={(e) => e.preventDefault()}
+                                    onclick={() => applyComposerStyle("italic")}
+                                >
+                                    <em>I</em>
+                                </button>
+                                <button
+                                    class="fmt-btn"
+                                    type="button"
+                                    title="Strikethrough (Ctrl+Shift+X)"
+                                    onmousedown={(e) => e.preventDefault()}
+                                    onclick={() => applyComposerStyle("strikethrough")}
+                                >
+                                    <s>S</s>
+                                </button>
+                                <button
+                                    class="fmt-btn mono"
+                                    type="button"
+                                    title="Monospace (Ctrl+M)"
+                                    onmousedown={(e) => e.preventDefault()}
+                                    onclick={() => applyComposerStyle("monospace")}
+                                >
+                                    &lt;&gt;
+                                </button>
+                                <button
+                                    class="fmt-btn"
+                                    type="button"
+                                    title="Spoiler (Ctrl+P)"
+                                    onmousedown={(e) => e.preventDefault()}
+                                    onclick={() => applyComposerStyle("spoiler")}
+                                >
+                                    ||
+                                </button>
+                                {#if draftStyleRanges.length > 0}
+                                    <span class="fmt-count">{draftStyleRanges.length} styled</span>
+                                    <button
+                                        class="fmt-clear"
+                                        type="button"
+                                        onmousedown={(e) => e.preventDefault()}
+                                        onclick={() => (draftStyleRanges = [])}
+                                    >
+                                        Clear styles
+                                    </button>
+                                {/if}
+                            </div>
+                        {/if}
+
                         <div class="composer">
                             {#if recordingVoice}
                                 <div class="voice-recording-bar">
@@ -3418,15 +4633,64 @@
                                         📎
                                     </button>
                                     <button
+                                        class="ghost-btn attach-btn"
+                                        class:active={showEmojiPicker}
+                                        type="button"
+                                        title="Insert emoji (or type :shortcode:)"
+                                        aria-expanded={showEmojiPicker}
+                                        onclick={() => {
+                                            gifPickerOpen = false;
+                                            showStickerPicker = false;
+                                            showEmojiPicker = !showEmojiPicker;
+                                        }}
+                                        disabled={sending}
+                                    >
+                                        ☺
+                                    </button>
+                                    <button
                                         class="ghost-btn gif-btn"
                                         class:active={gifPickerOpen}
                                         type="button"
                                         title="Browse and send GIFs (KLIPY / GIPHY)"
                                         aria-expanded={gifPickerOpen}
-                                        onclick={() => (gifPickerOpen = !gifPickerOpen)}
+                                        onclick={() => {
+                                            showEmojiPicker = false;
+                                            showStickerPicker = false;
+                                            gifPickerOpen = !gifPickerOpen;
+                                        }}
                                         disabled={sending}
                                     >
                                         GIF
+                                    </button>
+                                    <button
+                                        class="ghost-btn attach-btn"
+                                        class:active={showStickerPicker}
+                                        type="button"
+                                        title="Stickers"
+                                        aria-expanded={showStickerPicker}
+                                        onclick={() => {
+                                            gifPickerOpen = false;
+                                            showEmojiPicker = false;
+                                            showStickerPicker = !showStickerPicker;
+                                        }}
+                                        disabled={sending}
+                                    >
+                                        ◱
+                                    </button>
+                                    <button
+                                        class="ghost-btn attach-btn"
+                                        type="button"
+                                        title="Create a poll"
+                                        aria-label="Create a poll"
+                                        onclick={() => {
+                                            gifPickerOpen = false;
+                                            showEmojiPicker = false;
+                                            showStickerPicker = false;
+                                            showPollModal = true;
+                                        }}
+                                        disabled={sending}
+                                    >
+                                        📊
                                     </button>
                                     <button
                                         class="ghost-btn attach-btn"
@@ -3484,10 +4748,15 @@
     {#if forwardTarget}
         <SignalForwardModal
             {threads}
-            previewText={previewLabelForMessage(forwardTarget)}
+            previewText={forwardTargets && forwardTargets.length > 1
+                ? `${forwardTargets.length} selected messages`
+                : previewLabelForMessage(forwardTarget)}
             busy={forwardingBusy}
             onSelect={handleForwardToThread}
-            onClose={() => (forwardTarget = null)}
+            onClose={() => {
+                forwardTarget = null;
+                forwardTargets = null;
+            }}
         />
     {/if}
 
@@ -3501,6 +4770,65 @@
                 folderModalOpen = false;
                 folderModalInitialId = null;
             }}
+        />
+    {/if}
+
+    {#if showNewChatModal}
+        <SignalNewChatModal
+            onOpenThread={(threadId) => void handleOpenLookupThread(threadId)}
+            onClose={() => (showNewChatModal = false)}
+        />
+    {/if}
+
+    {#if showSettingsModal}
+        <SignalSettingsModal
+            onSaved={() => {
+                flashHeaderSaved();
+                void refreshThreads();
+            }}
+            onClose={() => (showSettingsModal = false)}
+        />
+    {/if}
+
+    {#if showInfoModal && selectedThread}
+        <SignalInfoModal
+            thread={selectedThread}
+            onChanged={async () => {
+                await refreshThreads();
+                flashHeaderSaved();
+            }}
+            onCleared={() => {
+                messages = [];
+                void refreshThreads();
+                flashHeaderSaved();
+            }}
+            onClose={() => (showInfoModal = false)}
+        />
+    {/if}
+
+    {#if showMediaGallery && selectedThread}
+        <SignalMediaGalleryModal
+            threadId={selectedThread.thread_id}
+            title={selectedThread.title}
+            onSaveAttachment={(ts, idx, name) =>
+                void handleSaveAttachmentAs(selectedThread.thread_id, ts, idx, name)}
+            onClose={() => (showMediaGallery = false)}
+        />
+    {/if}
+
+    {#if showPollModal && selectedThread}
+        <SignalPollModal
+            busy={pollBusy}
+            onCreate={handleCreatePollSubmit}
+            onClose={() => (showPollModal = false)}
+        />
+    {/if}
+
+    {#if messageInfoTimestamp !== null && selectedThread}
+        <SignalMessageInfoModal
+            threadId={selectedThread.thread_id}
+            timestamp={messageInfoTimestamp}
+            onClose={() => (messageInfoTimestamp = null)}
         />
     {/if}
 
@@ -3528,6 +4856,35 @@
                 ></video>
             {:else}
                 <img src={lightbox.url} alt="Attachment preview" />
+            {/if}
+            {#if !lightbox.viewOnce && lightbox.meta}
+                {@const meta = lightbox.meta}
+                {@const lbUrl = lightbox.url}
+                {@const lbIsVideo = lightbox.isVideo}
+                <div class="lightbox-actions" role="toolbar" aria-label="Media actions" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
+                    {#if !lbIsVideo}
+                        <button
+                            class="secondary-btn compact"
+                            type="button"
+                            onclick={() => void handleCopyImageUrl(lbUrl)}
+                        >
+                            Copy image
+                        </button>
+                    {/if}
+                    <button
+                        class="secondary-btn compact"
+                        type="button"
+                        onclick={() =>
+                            void handleSaveAttachmentAs(
+                                meta.threadId,
+                                meta.timestamp,
+                                meta.attachmentIndex,
+                                meta.fileName,
+                            )}
+                    >
+                        Save As…
+                    </button>
+                </div>
             {/if}
         </div>
     {/if}
@@ -4635,12 +5992,6 @@
         font-weight: 600;
     }
 
-    .msg-audio {
-        width: 240px;
-        max-width: 100%;
-        height: 32px;
-    }
-
     .link-previews {
         display: flex;
         flex-direction: column;
@@ -5205,8 +6556,424 @@
     .lightbox img,
     .lightbox video {
         max-width: 92vw;
-        max-height: 86vh;
+        max-height: 80vh;
         border-radius: 10px;
         box-shadow: 0 12px 40px rgba(0, 0, 0, 0.6);
+    }
+
+    .lightbox-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+    }
+
+    /* 1.5.0 parity styles */
+    .chat-main.custom-theme .msg-row.outgoing .msg-bubble {
+        background: var(--sig-bubble-out);
+        color: var(--sig-bubble-out-text);
+        border-color: var(--sig-accent);
+    }
+
+    .verified-mark {
+        color: #2ecc71;
+        font-weight: 700;
+    }
+
+    .verified-pill {
+        font-size: 10.5px;
+        font-weight: 600;
+        padding: 1px 6px;
+        border-radius: 999px;
+        color: #2ecc71;
+        background: color-mix(in srgb, #2ecc71 14%, transparent);
+        border: 1px solid color-mix(in srgb, #2ecc71 38%, transparent);
+        white-space: nowrap;
+    }
+
+    .mute-pill {
+        font-size: 10.5px;
+        padding: 1px 6px;
+        border-radius: 999px;
+        color: var(--muted);
+        background: var(--hover);
+        border: 1px solid var(--border);
+        white-space: nowrap;
+    }
+
+    .req-pill {
+        color: #f5a623;
+        border-color: color-mix(in srgb, #f5a623 45%, transparent);
+        background: color-mix(in srgb, #f5a623 12%, transparent);
+    }
+
+    .banner-pinned {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 6px 12px;
+        border-bottom: 1px solid var(--border);
+        background: var(--panel);
+        flex: none;
+    }
+
+    .pinned-jump {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 2px 4px;
+        border: none;
+        background: transparent;
+        color: var(--text);
+        font-size: 12.5px;
+        text-align: left;
+        cursor: pointer;
+    }
+
+    .pinned-jump:hover {
+        color: var(--accent);
+    }
+
+    .pinned-copy {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .pinned-count {
+        font-size: 11px;
+        color: var(--muted);
+        font-weight: 600;
+        flex: none;
+    }
+
+    .banner-safety,
+    .banner-request {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 8px;
+        padding: 8px 14px;
+        font-size: 12.5px;
+        border-bottom: 1px solid var(--border);
+        flex: none;
+    }
+
+    .banner-safety {
+        background: color-mix(in srgb, #f5a623 12%, var(--panel));
+        color: var(--text);
+    }
+
+    .banner-request {
+        background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+        color: var(--text);
+    }
+
+    .banner-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+    }
+
+    .compact-btn {
+        padding: 4px 10px;
+        font-size: 12px;
+    }
+
+    .msg-select-cb {
+        align-self: center;
+        width: 16px;
+        height: 16px;
+        margin-right: 6px;
+        accent-color: var(--accent);
+        cursor: pointer;
+        flex: none;
+    }
+
+    .msg-row.selected-row {
+        background: color-mix(in srgb, var(--accent) 10%, transparent);
+        border-radius: 10px;
+    }
+
+    .att-actions,
+    .video-actions {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+    }
+
+    .video-actions {
+        position: absolute;
+        top: 6px;
+        right: 6px;
+    }
+
+    .media-wrap {
+        position: relative;
+        display: inline-flex;
+        max-width: 100%;
+    }
+
+    .media-overlay-actions {
+        position: absolute;
+        top: 6px;
+        right: 6px;
+        display: flex;
+        gap: 4px;
+        opacity: 0;
+        transition: opacity 0.14s ease;
+    }
+
+    .media-wrap > .media-overlay-btn {
+        position: absolute;
+        top: 6px;
+        right: 6px;
+        opacity: 0;
+        transition: opacity 0.14s ease;
+    }
+
+    .media-wrap:hover .media-overlay-actions,
+    .media-wrap:focus-within .media-overlay-actions,
+    .media-wrap:hover > .media-overlay-btn,
+    .media-wrap:focus-within > .media-overlay-btn {
+        opacity: 1;
+    }
+
+    .media-overlay-btn {
+        background: rgba(15, 18, 28, 0.78);
+        color: #fff;
+        border: 1px solid rgba(255, 255, 255, 0.22);
+        font-size: 11px;
+        padding: 2px 7px;
+        border-radius: 6px;
+    }
+
+    .file-card-wrap {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+    }
+
+    .poll-card {
+        min-width: 220px;
+        max-width: 340px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+    }
+
+    .poll-question {
+        font-weight: 600;
+        font-size: 13.5px;
+    }
+
+    .poll-options {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+    }
+
+    .poll-opt {
+        position: relative;
+        overflow: hidden;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 6px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: color-mix(in srgb, var(--bg) 50%, transparent);
+        color: inherit;
+        font-size: 12.5px;
+        text-align: left;
+        cursor: pointer;
+    }
+
+    .poll-opt:disabled {
+        cursor: default;
+        opacity: 0.85;
+    }
+
+    .poll-opt.voted {
+        border-color: var(--sig-accent, var(--accent));
+        font-weight: 600;
+    }
+
+    .poll-bar {
+        position: absolute;
+        inset: 0 auto 0 0;
+        background: color-mix(in srgb, var(--sig-accent, var(--accent)) 22%, transparent);
+        pointer-events: none;
+        transition: width 0.2s ease;
+    }
+
+    .poll-opt-label,
+    .poll-opt-count {
+        position: relative;
+        z-index: 1;
+    }
+
+    .poll-opt-count {
+        font-size: 11.5px;
+        opacity: 0.85;
+        font-variant-numeric: tabular-nums;
+    }
+
+    .poll-foot {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 11px;
+        opacity: 0.82;
+    }
+
+    .poll-close-btn {
+        border: 1px solid currentColor;
+        border-radius: 6px;
+        background: transparent;
+        color: inherit;
+        font-size: 11px;
+        padding: 2px 7px;
+        cursor: pointer;
+    }
+
+    .msg-pin {
+        font-size: 10.5px;
+        opacity: 0.85;
+    }
+
+    .reaction-picker-wrap {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+    }
+
+    .reaction-emoji-popover {
+        z-index: 60;
+    }
+
+    .multiselect-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 8px 14px;
+        border-top: 1px solid var(--border);
+        background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+        flex: none;
+    }
+
+    .multiselect-count {
+        font-size: 12.5px;
+        font-weight: 600;
+    }
+
+    .multiselect-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+    }
+
+    .shortcode-popover {
+        position: absolute;
+        left: 14px;
+        bottom: calc(100% + 6px);
+        z-index: 55;
+        min-width: 210px;
+        max-height: 220px;
+        overflow-y: auto;
+        padding: 4px;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        background: var(--panel);
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+    }
+
+    .sc-char {
+        margin-right: 6px;
+        font-size: 15px;
+    }
+
+    .sc-name {
+        font-size: 12px;
+        color: var(--muted);
+    }
+
+    .composer-popover {
+        position: absolute;
+        left: 14px;
+        bottom: calc(100% + 6px);
+        z-index: 60;
+    }
+
+    .draft-preview-card {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 12px;
+        border-top: 1px solid var(--border);
+        background: var(--bg);
+        font-size: 12px;
+    }
+
+    .format-bar {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        padding: 4px 14px 0;
+        border-top: 1px solid var(--border);
+        background: var(--panel);
+    }
+
+    .fmt-btn {
+        min-width: 24px;
+        height: 22px;
+        padding: 0 5px;
+        border-radius: 5px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--muted);
+        font-size: 12px;
+        cursor: pointer;
+    }
+
+    .fmt-btn.mono {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+    }
+
+    .fmt-btn:hover {
+        background: var(--hover);
+        color: var(--text);
+        border-color: var(--border);
+    }
+
+    .fmt-count {
+        margin-left: 6px;
+        font-size: 11px;
+        color: var(--accent);
+        font-weight: 600;
+    }
+
+    .fmt-clear {
+        border: none;
+        background: transparent;
+        color: var(--muted);
+        font-size: 11px;
+        text-decoration: underline;
+        cursor: pointer;
     }
 </style>

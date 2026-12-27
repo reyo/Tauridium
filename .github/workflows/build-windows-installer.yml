@@ -14,7 +14,7 @@ env:
 
 jobs:
   build-windows-x64:
-    name: Build Windows x64 Installer (1.4.0)
+    name: Build Windows x64 Installer (1.5.0)
     runs-on: windows-latest
     timeout-minutes: 90
     defaults:
@@ -83,14 +83,14 @@ jobs:
       - name: Upload Windows installers as artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: tauridium-1.4.0-windows-x64-installers
+          name: tauridium-1.5.0-windows-x64-installers
           if-no-files-found: error
           path: release/windows-installers/*
-      - name: Publish installers to GitHub Release (signal-1.4.0)
+      - name: Publish installers to GitHub Release (signal-1.5.0)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = "signal-1.4.0"
+          $tag = "signal-1.5.0"
           $files = Get-ChildItem -Path "release/windows-installers/*" | ForEach-Object { $_.FullName }
           $exists = gh release view $tag --repo ${{ github.repository }} 2>$null
           if ($LASTEXITCODE -eq 0) {
@@ -100,6 +100,6 @@ jobs:
               --repo ${{ github.repository }} `
               --target ${{ github.sha }} `
               --prerelease `
-              --title "Tauridium 1.4.0 (Native Signal)" `
-              --notes "Native Windows 11 x64 upgrade installers (NSIS .exe and MSI) for Tauridium 1.4.0 adding Signal Chat Folders (read, filter, create, edit, reorder, delete synced via Signal Storage Service) and custom-themed Windows classic menu bar matching Tauridium Dark, OLED, and Light palettes."
+              --title "Tauridium 1.5.0 (Native Signal)" `
+              --notes "Native Windows 11 x64 upgrade installers (NSIS .exe and MSI) for Tauridium 1.5.0 adding Signal Desktop parity features: emoji picker & shortcodes, outgoing text formatting, Storage Service sync (pin/archive/timed mute/nicknames/identity/settings), All Media gallery, New Chat lookup, pinned messages, polls, Save As/Copy image, multi-select bulk actions, Safety Numbers, Message Requests, Message Info, Stickers, draft Link Previews, voice player speeds, per-chat themes, and extended GroupsV2 management."
           }

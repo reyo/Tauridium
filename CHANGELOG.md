@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.5.0] - 2026-12-27
+
+### Added
+
+- Native Signal Messenger desktop parity expansion across daily UX, privacy/security, contacts, media, and groups:
+  - **Daily messaging UX**: categorized emoji picker, `:shortcode:` autocomplete, outgoing text formatting (`bold`, `italic`, `strikethrough`, `monospace`, `spoiler` with toolbar and keyboard shortcuts), pinned messages with header banner, interactive polls (create, vote, terminate), *All Media* gallery (`Media`, `Files`, `Links`), New Chat lookup (`@username`, phone, contacts), Save As and Copy image actions, multi-select bulk forward/delete, and keyboard shortcuts (`↑` edit last outgoing, `Ctrl+K` search).
+  - **Storage Service sync**: sync conversation pin, archive, timed mute (`1h`/`8h`/`1d`/`1w`/always), contact nicknames/notes, identity verification state, and account privacy settings across phone and linked devices.
+  - **Privacy, security, and contacts**: Safety Numbers (60-digit v2 fingerprint, QR code, verify/clear, key-change warning banner), Message Requests (`Accept`, `Delete`, `Block`, `Block & Delete`), per-recipient Message Info (delivered/read timestamps), contact nicknames & notes, clear/delete conversation (local or synced), and Account & Privacy settings (profile name/about/emoji, avatar removal, read receipts, typing indicators, link previews, sealed sender indicators).
+  - **Media and extended groups**: Signal Stickers (browse, add/remove packs via `signal.art` or `packId:packKey`, send stickers), debounced outgoing Link Preview draft card with dismiss, enhanced voice message player (`1x`/`1.5x`/`2x` speed + waveform), 8 per-chat theme presets, and extended GroupsV2 management (avatar upload/clear, admin/member role toggle, invite link mode/copy/reset, attributes/members access, announcements-only mode, join request approve/deny).
+
 ## [1.4.0] - 2026-12-27
 
 ### Added
