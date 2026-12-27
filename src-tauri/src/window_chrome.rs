@@ -93,6 +93,15 @@ pub(crate) fn snapshot(app: &AppHandle) -> Snapshot {
     }
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn resolved_tauri_theme(theme: &str, high_contrast: bool) -> tauri::Theme {
+    if high_contrast || theme == "light" {
+        tauri::Theme::Light
+    } else {
+        tauri::Theme::Dark
+    }
+}
+
 pub(crate) fn content_top(app: &AppHandle) -> f64 {
     let state = app.state::<WindowChromeState>();
     let scale = app
@@ -103,6 +112,15 @@ pub(crate) fn content_top(app: &AppHandle) -> f64 {
 }
 
 pub(crate) fn refresh(app: &AppHandle) {
+    refresh_inner(app, false);
+}
+
+#[cfg(windows)]
+fn refresh_forced(app: &AppHandle) {
+    refresh_inner(app, true);
+}
+
+fn refresh_inner(app: &AppHandle, #[allow(unused_variables)] force: bool) {
     let enabled = app
         .state::<WindowChromeState>()
         .enabled
@@ -115,8 +133,13 @@ pub(crate) fn refresh(app: &AppHandle) {
     // Native calls stay on the window thread; no settings lock crosses them.
     if let Err(error) = app.run_on_main_thread(move || {
         #[cfg(windows)]
-        if let Err(error) = platform::colors(&handle) {
-            crate::startup_diagnostics::log("primary", "titlebar.colors.error", &error);
+        {
+            if force {
+                platform::invalidate_theme_cache(&handle);
+            }
+            if let Err(error) = platform::colors(&handle) {
+                crate::startup_diagnostics::log("primary", "titlebar.colors.error", &error);
+            }
         }
         if !enabled {
             return;
@@ -216,6 +239,7 @@ fn classic_fallback(app: &AppHandle, reason: &str) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     crate::reposition_active(app);
+    refresh_forced(app);
     Ok(())
 }
 
@@ -383,6 +407,8 @@ pub(crate) fn keep_menu_unified(app: &AppHandle) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         layout(app)?;
     }
+    #[cfg(windows)]
+    refresh_forced(app);
     Ok(())
 }
 
@@ -476,5 +502,14 @@ mod tests {
         assert!(requested(&serde_json::json!({})));
         assert!(requested(&serde_json::json!({"unifiedTitleBar": true})));
         assert!(!requested(&serde_json::json!({"unifiedTitleBar": false})));
+    }
+
+    #[test]
+    fn resolved_tauri_theme_maps_light_dark_oled_and_high_contrast() {
+        assert_eq!(resolved_tauri_theme("light", false), tauri::Theme::Light);
+        assert_eq!(resolved_tauri_theme("dark", false), tauri::Theme::Dark);
+        assert_eq!(resolved_tauri_theme("oled", false), tauri::Theme::Dark);
+        assert_eq!(resolved_tauri_theme("dark", true), tauri::Theme::Light);
+        assert_eq!(resolved_tauri_theme("oled", true), tauri::Theme::Light);
     }
 }

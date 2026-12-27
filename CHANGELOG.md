@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.3.1] - 2026-12-27
+
+### Fixed
+
+- Windows classic Win32 menu bar (`Tauridium / Edit / View / Navigate / Services / About`) remaining stuck in the previous Light or Dark theme after switching themes:
+  - Synchronize `window.set_theme(Some(target_theme))` on every theme change so `tao`, WebView2 `PreferredColorScheme`, and `muda`'s classic menu bar subclass (`WM_UAHDRAWMENU` / `WM_UAHDRAWMENUITEM`) update immediately instead of staying pinned to the startup theme.
+  - Queue `DrawMenuBar` + `RedrawWindow(RDW_FRAME)` after Tauri delivers `set_theme_for_hwnd` to `muda` (replacing the direct `DefWindowProcW(WM_NCACTIVATE)` call that bypassed `muda`'s subclass), re-sync menu theme after `app.set_menu` and classic fallback, and install a lightweight `WM_SETTINGCHANGE` watcher subclass in classic mode so `System` theme follows Windows OS Light/Dark toggles live.
+
 ## [1.3.0] - 2026-12-27
 
 ### Added

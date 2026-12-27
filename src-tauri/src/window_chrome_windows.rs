@@ -30,6 +30,7 @@ use windows_sys::Win32::{
 };
 
 const SUBCLASS: usize = 0x54415552;
+const CLASSIC_THEME_SUBCLASS: usize = 0x54415553;
 const UXTHEME_REFRESH_IMMERSIVE_COLOR_POLICY_STATE: usize = 104;
 const UXTHEME_ALLOW_DARK_MODE_FOR_WINDOW: usize = 133;
 const UXTHEME_SET_PREFERRED_APP_MODE: usize = 135;
@@ -43,6 +44,123 @@ static UXTHEME_MODULE: LazyLock<usize> = LazyLock::new(|| {
     // SAFETY: static NUL-terminated ASCII DLL name; module remains loaded for process lifetime.
     unsafe { LoadLibraryA(b"uxtheme.dll\0".as_ptr()) as usize }
 });
+
+pub(super) fn invalidate_theme_cache(app: &AppHandle) {
+    CLASSIC_THEME.store(u64::MAX, Ordering::Release);
+    if let Some(window) = app.get_window("main") {
+        if let Ok(hwnd) = window.hwnd() {
+            // SAFETY: UI-thread-only frame lookup on owned main HWND.
+            if let Some(data) = unsafe { frame(hwnd.0 as HWND) } {
+                unsafe { data.as_ref() }.applied_theme.set(None);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn classic_theme_procedure(
+    hwnd: HWND,
+    message: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _: usize,
+    reference: usize,
+) -> LRESULT {
+    // SAFETY: boxed AppHandle is owned exclusively by this subclass until removal/WM_NCDESTROY.
+    if message == WM_NCDESTROY {
+        unsafe {
+            RemoveWindowSubclass(hwnd, Some(classic_theme_procedure), CLASSIC_THEME_SUBCLASS);
+        }
+        let result = unsafe { DefSubclassProc(hwnd, message, wp, lp) };
+        if reference != 0 {
+            drop(unsafe { Box::from_raw(reference as *mut AppHandle) });
+        }
+        return result;
+    }
+    if matches!(
+        message,
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED
+    ) && reference != 0
+    {
+        let app = unsafe { &*(reference as *const AppHandle) }.clone();
+        let out = unsafe { DefSubclassProc(hwnd, message, wp, lp) };
+        CLASSIC_THEME.store(u64::MAX, Ordering::Release);
+        super::refresh(&app);
+        return out;
+    }
+    unsafe { DefSubclassProc(hwnd, message, wp, lp) }
+}
+
+unsafe fn ensure_classic_theme_watcher(hwnd: HWND, app: &AppHandle) {
+    let mut existing = 0;
+    // SAFETY: owned main HWND on UI thread; avoids installing duplicate subclasses.
+    if unsafe {
+        GetWindowSubclass(
+            hwnd,
+            Some(classic_theme_procedure),
+            CLASSIC_THEME_SUBCLASS,
+            &mut existing,
+        )
+    } != 0
+    {
+        return;
+    }
+    let raw = Box::into_raw(Box::new(app.clone()));
+    if unsafe {
+        SetWindowSubclass(
+            hwnd,
+            Some(classic_theme_procedure),
+            CLASSIC_THEME_SUBCLASS,
+            raw as usize,
+        )
+    } == 0
+    {
+        // SAFETY: registration failed so Windows never took ownership.
+        drop(unsafe { Box::from_raw(raw) });
+    }
+}
+
+unsafe fn remove_classic_theme_watcher(hwnd: HWND) {
+    let mut data = 0;
+    // SAFETY: owned main HWND on UI thread; balances ensure_classic_theme_watcher allocation.
+    if unsafe {
+        GetWindowSubclass(
+            hwnd,
+            Some(classic_theme_procedure),
+            CLASSIC_THEME_SUBCLASS,
+            &mut data,
+        )
+    } != 0
+        && unsafe {
+            RemoveWindowSubclass(hwnd, Some(classic_theme_procedure), CLASSIC_THEME_SUBCLASS)
+        } != 0
+        && data != 0
+    {
+        drop(unsafe { Box::from_raw(data as *mut AppHandle) });
+    }
+}
+
+unsafe fn apply_dwm_colors(
+    hwnd: HWND,
+    dark: u32,
+    background: u32,
+    foreground: u32,
+) -> Result<(), String> {
+    for (name, color) in [
+        (DWMWA_USE_IMMERSIVE_DARK_MODE, dark),
+        (DWMWA_CAPTION_COLOR, background),
+        (DWMWA_TEXT_COLOR, foreground),
+    ] {
+        // SAFETY: owned HWND and documented 4-byte DWM color/boolean attributes.
+        let result =
+            unsafe { DwmSetWindowAttribute(hwnd, name as u32, (&color as *const u32).cast(), 4) };
+        // These color attributes require Windows 11. Earlier Windows keeps
+        // its system caption colors; no experimental WebView API is needed.
+        if result < 0 && result as u32 != 0x80070057 {
+            return Err(format!("Unable to apply title-bar colors ({result:#x})"));
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn system_is_dark() -> Option<bool> {
     let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
@@ -198,6 +316,9 @@ unsafe fn install_frame(hwnd: HWND, app: Option<AppHandle>) -> Result<(), String
     }
     if unsafe { frame(hwnd) }.is_some() {
         return Err("Window frame is already installed".into());
+    }
+    unsafe {
+        remove_classic_theme_watcher(hwnd);
     }
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
     let data = Box::new(Frame {
@@ -401,21 +522,10 @@ pub(super) fn colors(app: &AppHandle) -> Result<(), String> {
     let window = app.get_window("main").ok_or("Main window is unavailable")?;
     let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as HWND;
     let Snapshot { theme, .. } = super::snapshot(app);
-    let mut dark = u32::from(theme != "light");
-    let mut menu_mode = if dark != 0 {
-        PREFERRED_APP_MODE_FORCE_DARK
-    } else {
-        PREFERRED_APP_MODE_FORCE_LIGHT
-    };
-    let (mut background, mut foreground) = match theme.as_str() {
-        "light" => (0x00f8f4f3u32, 0x0030201cu32),
-        "oled" => (0u32, 0x00f5f5f5u32),
-        _ => (0x0030221fu32, 0x00efe8e8u32),
-    };
     // Windows high-contrast colors take precedence over every app theme.
     let mut contrast: HIGHCONTRASTW = unsafe { std::mem::zeroed() };
     contrast.cbSize = size_of::<HIGHCONTRASTW>() as u32;
-    if unsafe {
+    let high_contrast = unsafe {
         SystemParametersInfoW(
             SPI_GETHIGHCONTRAST,
             contrast.cbSize,
@@ -423,20 +533,39 @@ pub(super) fn colors(app: &AppHandle) -> Result<(), String> {
             0,
         )
     } != 0
-        && contrast.dwFlags & HCF_HIGHCONTRASTON != 0
-    {
-        dark = 0;
-        menu_mode = PREFERRED_APP_MODE_DEFAULT;
-        background = unsafe { GetSysColor(COLOR_WINDOW) };
-        foreground = unsafe { GetSysColor(COLOR_WINDOWTEXT) };
-    }
-    // SAFETY: owned HWND; only documented color attributes, uxtheme menu flush, and frame redraw.
+        && contrast.dwFlags & HCF_HIGHCONTRASTON != 0;
+
+    let target_theme = super::resolved_tauri_theme(&theme, high_contrast);
+    let is_dark = target_theme == tauri::Theme::Dark;
+    let dark = u32::from(is_dark);
+    let menu_mode = if high_contrast {
+        PREFERRED_APP_MODE_DEFAULT
+    } else if is_dark {
+        PREFERRED_APP_MODE_FORCE_DARK
+    } else {
+        PREFERRED_APP_MODE_FORCE_LIGHT
+    };
+    let (background, foreground) = if high_contrast {
+        (unsafe { GetSysColor(COLOR_WINDOW) }, unsafe {
+            GetSysColor(COLOR_WINDOWTEXT)
+        })
+    } else {
+        match theme.as_str() {
+            "light" => (0x00f8f4f3u32, 0x0030201cu32),
+            "oled" => (0u32, 0x00f5f5f5u32),
+            _ => (0x0030221fu32, 0x00efe8e8u32),
+        }
+    };
+
+    // SAFETY: owned HWND on UI thread; synchronizes tao/muda menu bar theme, uxtheme popup
+    // menus, DWM caption colors, and classic OS theme change notifications.
     unsafe {
         let next_key = (background, foreground, dark);
         let theme_changed = if let Some(data) = frame(hwnd) {
             data.as_ref().background.set(background);
             data.as_ref().applied_theme.replace(Some(next_key)) != Some(next_key)
         } else {
+            ensure_classic_theme_watcher(hwnd, app);
             let packed = (u64::from(dark) << 48)
                 | (u64::from(background & 0x00ff_ffff) << 24)
                 | u64::from(foreground & 0x00ff_ffff);
@@ -444,21 +573,13 @@ pub(super) fn colors(app: &AppHandle) -> Result<(), String> {
         };
 
         if theme_changed {
-            apply_menu_theme(hwnd, menu_mode, dark != 0);
+            apply_menu_theme(hwnd, menu_mode, is_dark);
+            // Updates tao's window theme, propagates WebView2 PreferredColorScheme, and
+            // sends muda's MENU_UPDATE_THEME to repaint the classic Win32 menu bar.
+            let _ = window.set_theme(Some(target_theme));
         }
 
-        for (name, color) in [
-            (DWMWA_USE_IMMERSIVE_DARK_MODE, dark),
-            (DWMWA_CAPTION_COLOR, background),
-            (DWMWA_TEXT_COLOR, foreground),
-        ] {
-            let result = DwmSetWindowAttribute(hwnd, name as u32, (&color as *const u32).cast(), 4);
-            // These color attributes require Windows 11. Earlier Windows keeps
-            // its system caption colors; no experimental WebView API is needed.
-            if result < 0 && result as u32 != 0x80070057 {
-                return Err(format!("Unable to apply title-bar colors ({result:#x})"));
-            }
-        }
+        apply_dwm_colors(hwnd, dark, background, foreground)?;
 
         if theme_changed {
             SetWindowPos(
@@ -470,18 +591,32 @@ pub(super) fn colors(app: &AppHandle) -> Result<(), String> {
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
-            RedrawWindow(
-                hwnd,
-                ptr::null(),
-                ptr::null_mut(),
-                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW | RDW_ALLCHILDREN,
-            );
-            if IsWindowVisible(hwnd) != 0 {
-                let active = GetForegroundWindow() == hwnd;
-                DefWindowProcW(hwnd, WM_NCACTIVATE, usize::from(!active), 0);
-                DefWindowProcW(hwnd, WM_NCACTIVATE, usize::from(active), 0);
-            }
-            let _ = DwmFlush();
+            // Queue the final menu-bar and non-client redraw after Tauri's own
+            // `run_on_main_thread` closure delivers `set_theme_for_hwnd` to muda.
+            let after_handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                let Some(main_win) = after_handle.get_window("main") else {
+                    return;
+                };
+                let Ok(raw_hwnd) = main_win.hwnd() else {
+                    return;
+                };
+                let main_hwnd = raw_hwnd.0 as HWND;
+                // SAFETY: owned main HWND on UI thread after muda theme state updated.
+                unsafe {
+                    let _ = apply_dwm_colors(main_hwnd, dark, background, foreground);
+                    if !GetMenu(main_hwnd).is_null() {
+                        DrawMenuBar(main_hwnd);
+                    }
+                    RedrawWindow(
+                        main_hwnd,
+                        ptr::null(),
+                        ptr::null_mut(),
+                        RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW | RDW_ALLCHILDREN,
+                    );
+                    let _ = DwmFlush();
+                }
+            });
         } else {
             InvalidateRect(hwnd, ptr::null(), 0);
         }
