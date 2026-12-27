@@ -89,7 +89,20 @@ commands.allow = [
   "signal_get_gif_config",
   "signal_set_gif_config",
   "signal_search_gifs",
-  "signal_send_gif"
+  "signal_send_gif",
+  "signal_delete_message",
+  "signal_edit_message",
+  "signal_send_typing",
+  "signal_search_messages",
+  "signal_update_thread_state",
+  "signal_set_expire_timer",
+  "signal_mark_view_once_viewed",
+  "signal_get_special_media",
+  "signal_forward_message",
+  "signal_get_group_info",
+  "signal_create_group",
+  "signal_update_group",
+  "signal_leave_group"
 ]
 
 [[permission]]

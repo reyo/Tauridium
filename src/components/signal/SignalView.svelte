@@ -2,35 +2,63 @@
     import { onDestroy, onMount, tick } from "svelte";
     import type { UnlistenFn } from "@tauri-apps/api/event";
     import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
+    import { openExternalUrl } from "../../lib/api";
+    import SignalForwardModal from "./SignalForwardModal.svelte";
     import SignalGifPicker from "./SignalGifPicker.svelte";
+    import SignalGroupModal from "./SignalGroupModal.svelte";
+    import SignalMessageBody from "./SignalMessageBody.svelte";
     import {
         onSignalLinkingUri,
+        onSignalMessageDeleted,
+        onSignalMessageEdited,
         onSignalMessageReceived,
         onSignalReactionUpdated,
         onSignalReceiptUpdated,
         onSignalStatusChanged,
         onSignalSyncProgress,
         onSignalThreadsUpdated,
+        onSignalTypingUpdated,
+        signalDeleteMessage,
+        signalEditMessage,
+        signalForwardMessage,
         signalGetAttachment,
         signalGetAvatar,
+        signalGetGroupInfo,
         signalGetMessages,
+        signalGetSpecialMedia,
         signalGetStatus,
         signalListThreads,
         signalMarkRead,
+        signalMarkViewOnceViewed,
+        signalSearchMessages,
         signalSendAttachment,
         signalSendGif,
         signalSendMessage,
         signalSendReaction,
+        signalSendTyping,
+        signalSetExpireTimer,
         signalSetUnread,
         signalStartLinking,
         signalSyncContacts,
         signalUnlink,
+        signalUpdateThreadState,
         type SignalAttachment,
         type SignalConnectionStatus,
         type SignalGifItem,
+        type SignalGroupInfo,
+        type SignalGroupMember,
         type SignalMessage,
+        type SignalSearchResult,
         type SignalThreadSummary,
     } from "./signalApi";
+    import {
+        encodeMentionsForSend,
+        formatDateSeparator,
+        formatDuration,
+        formatExpireTimer,
+        isSameCalendarDay,
+        type DraftMention,
+    } from "./signalFormat";
 
     interface Props {
         active?: boolean;
@@ -44,24 +72,50 @@
         contentType?: string;
         dataBase64?: string;
         previewUrl?: string;
+        isImage?: boolean;
         isVideo?: boolean;
+        isAudio?: boolean;
         isGif?: boolean;
+        isVoiceNote?: boolean;
     }
 
     interface LightboxMedia {
         url: string;
         isVideo: boolean;
         isGif: boolean;
+        viewOnce?: { threadId: string; timestamp: number };
+    }
+
+    interface ReplyTarget {
+        id: number;
+        authorId: string;
+        authorName: string;
+        text: string;
+    }
+
+    interface EditTarget {
+        timestamp: number;
+        originalBody: string;
     }
 
     let { active = true, confirmUnlink }: Props = $props();
 
     const PAGE_SIZE = 50;
     const MAX_PENDING_ATTACHMENTS = 32;
-    const MAX_AUTO_VIDEO_BYTES = 10 * 1024 * 1024;
+    const MAX_AUTO_MEDIA_BYTES = 10 * 1024 * 1024;
     const MAX_AVATAR_CONCURRENCY = 3;
     const MAX_MEDIA_CONCURRENCY = 2;
     const QUICK_REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🙏", "🔥", "🎉"];
+    const EXPIRE_OPTIONS = [
+        { label: "Off", seconds: 0 },
+        { label: "30s", seconds: 30 },
+        { label: "5m", seconds: 300 },
+        { label: "1h", seconds: 3600 },
+        { label: "8h", seconds: 28800 },
+        { label: "1d", seconds: 86400 },
+        { label: "1w", seconds: 604800 },
+        { label: "4w", seconds: 2419200 },
+    ];
     const AVATAR_PALETTE = [
         "#3a76f0",
         "#635bff",
@@ -78,6 +132,8 @@
     let statusError = $state<string | null>(null);
     let actionError = $state<string | null>(null);
     let syncBanner = $state<string | null>(null);
+    let headerSavedBadge = $state(false);
+    let headerSavedTimer: ReturnType<typeof setTimeout> | null = null;
 
     let linkingUri = $state<string | null>(null);
     let linkingQrSvg = $state<string | null>(null);
@@ -88,25 +144,84 @@
     let threadsLoading = $state(false);
     let syncingContacts = $state(false);
     let filterQuery = $state("");
+    let sidebarSearchMode = $state<"chats" | "messages">("chats");
+    let globalSearchResults = $state<SignalSearchResult[]>([]);
+    let globalSearching = $state(false);
+    let globalSearchTimer: ReturnType<typeof setTimeout> | null = null;
+
     let showContactsDrawer = $state(false);
     let showArchived = $state(false);
+    let showBlocked = $state(false);
     let selectedThreadId = $state<string | null>(null);
 
     let messages = $state<SignalMessage[]>([]);
     let messagesLoading = $state(false);
     let loadingOlder = $state(false);
     let hasMoreMessages = $state(false);
+    let highlightedTs = $state<number | null>(null);
+    let highlightTimer: ReturnType<typeof setTimeout> | null = null;
+
+    let inChatSearchOpen = $state(false);
+    let inChatQuery = $state("");
+    let inChatResults = $state<SignalSearchResult[]>([]);
+    let inChatSearching = $state(false);
+    let inChatSearchTimer: ReturnType<typeof setTimeout> | null = null;
+
+    let chatMenuOpen = $state(false);
+    let groupModalMode = $state<"create" | "manage" | null>(null);
+    let forwardTarget = $state<SignalMessage | null>(null);
+    let forwardingBusy = $state(false);
 
     let draft = $state("");
+    let draftsByThread: Record<string, string> = {};
+    let draftMentions = $state<DraftMention[]>([]);
+    let draftMentionsByThread: Record<string, DraftMention[]> = {};
+    let replyTarget = $state<ReplyTarget | null>(null);
+    let replyByThread: Record<string, ReplyTarget | null> = {};
+    let editTarget = $state<EditTarget | null>(null);
+
     let pendingAttachments = $state<PendingAttachment[]>([]);
+    let sendAsViewOnce = $state(false);
     let pendingSeq = 0;
     let sending = $state(false);
     let gifPickerOpen = $state(false);
+    let dragActive = $state(false);
+    let dragDepth = 0;
 
+    // Voice note recorder
+    let recordingVoice = $state(false);
+    let recordingSeconds = $state(0);
+    let mediaRecorder: MediaRecorder | null = null;
+    let recordingStream: MediaStream | null = null;
+    let recordingChunks: Blob[] = [];
+    let recordingTimer: ReturnType<typeof setInterval> | null = null;
+    let recordingCancelled = false;
+
+    // Group mentions autocomplete
+    let groupMembersByThread = $state<Record<string, SignalGroupMember[]>>({});
+    let composerEl = $state<HTMLTextAreaElement | null>(null);
+    let mentionOpen = $state(false);
+    let mentionQuery = $state("");
+    let mentionStartIdx = $state(-1);
+    let mentionActiveIdx = $state(0);
+
+    // Per-message popovers / feedback
     let reactionPickerMsgId = $state<string | null>(null);
+    let deleteMenuMsgId = $state<string | null>(null);
+    let deleteBusy = $state<Record<string, boolean>>({});
+    let copiedMsgId = $state<string | null>(null);
+    let copiedTimer: ReturnType<typeof setTimeout> | null = null;
     let customReactionInput = $state("");
     let reactionBusy = $state<Record<string, boolean>>({});
 
+    // Typing indicators
+    let typingByThread = $state<Record<string, Record<string, string>>>({});
+    const typingExpiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+    let lastTypingSentAt = 0;
+    let typingSentThreadId: string | null = null;
+    let typingStopTimer: ReturnType<typeof setTimeout> | null = null;
+
+    // Avatars & media caches
     let avatars = $state<Record<string, string | null>>({});
     const avatarInFlight = new Set<string>();
     const avatarQueue: string[] = [];
@@ -115,7 +230,13 @@
     let attachmentPreviews = $state<Record<string, string>>({});
     let attachmentBusy = $state<Record<string, boolean>>({});
     const attachmentQueued = new Set<string>();
-    const mediaQueue: { threadId: string; timestamp: number; index: number; key: string }[] = [];
+    const mediaQueue: {
+        threadId: string;
+        timestamp: number;
+        index?: number;
+        specialKind?: string;
+        key: string;
+    }[] = [];
     const objectUrls = new Set<string>();
     let mediaWorkers = 0;
     let lightbox = $state<LightboxMedia | null>(null);
@@ -125,6 +246,7 @@
 
     function sortThreads(list: SignalThreadSummary[]): SignalThreadSummary[] {
         return [...list].sort((a, b) => {
+            if (a.is_blocked !== b.is_blocked) return a.is_blocked ? 1 : -1;
             if (a.is_pinned !== b.is_pinned) return a.is_pinned ? -1 : 1;
             if (a.is_pinned && b.is_pinned) {
                 const pinDiff = (a.pin_order ?? 9999) - (b.pin_order ?? 9999);
@@ -150,12 +272,13 @@
     const isSearching = $derived(filterQuery.trim().length > 0);
 
     const pinnedThreads = $derived(
-        filteredThreads.filter((t) => t.is_pinned && !t.is_archived),
+        filteredThreads.filter((t) => !t.is_blocked && t.is_pinned && !t.is_archived),
     );
 
     const activeChats = $derived(
         filteredThreads.filter(
             (t) =>
+                !t.is_blocked &&
                 !t.is_pinned &&
                 !t.is_archived &&
                 (t.last_timestamp !== null || t.unread_count > 0 || t.marked_unread),
@@ -165,6 +288,7 @@
     const contactOnlyThreads = $derived(
         filteredThreads.filter(
             (t) =>
+                !t.is_blocked &&
                 !t.is_pinned &&
                 !t.is_archived &&
                 t.last_timestamp === null &&
@@ -173,7 +297,11 @@
         ),
     );
 
-    const archivedThreads = $derived(filteredThreads.filter((t) => t.is_archived));
+    const archivedThreads = $derived(
+        filteredThreads.filter((t) => !t.is_blocked && t.is_archived),
+    );
+
+    const blockedThreads = $derived(filteredThreads.filter((t) => t.is_blocked));
 
     const selectedThread = $derived(
         threads.find((thread) => thread.thread_id === selectedThreadId) ?? null,
@@ -184,6 +312,40 @@
     );
 
     const showChat = $derived(status === "connected" || (status === "error" && threads.length > 0));
+
+    const canToggleViewOnce = $derived(
+        pendingAttachments.length === 1 &&
+            (!!pendingAttachments[0].isImage || !!pendingAttachments[0].isVideo) &&
+            !pendingAttachments[0].isVoiceNote,
+    );
+
+    const activeTypersLabel = $derived.by(() => {
+        if (!selectedThreadId) return "";
+        const map = typingByThread[selectedThreadId];
+        if (!map) return "";
+        const names = Object.values(map);
+        if (names.length === 0) return "";
+        if (names.length === 1) return `${names[0]} is typing…`;
+        if (names.length === 2) return `${names[0]} and ${names[1]} are typing…`;
+        return `${names[0]} and ${names.length - 1} others are typing…`;
+    });
+
+    const mentionCandidates = $derived.by(() => {
+        if (!mentionOpen || !selectedThread?.is_group) return [];
+        const members = groupMembersByThread[selectedThread.thread_id] ?? [];
+        const q = mentionQuery.trim().toLowerCase();
+        return members
+            .filter((m) => !m.is_self && (!q || m.name.toLowerCase().includes(q)))
+            .slice(0, 8);
+    });
+
+    function flashHeaderSaved() {
+        headerSavedBadge = true;
+        if (headerSavedTimer) clearTimeout(headerSavedTimer);
+        headerSavedTimer = setTimeout(() => {
+            headerSavedBadge = false;
+        }, 2200);
+    }
 
     function initialsFor(title: string): string {
         const words = title.trim().split(/\s+/).filter(Boolean);
@@ -204,13 +366,14 @@
         if (!timestamp) return "";
         const date = new Date(timestamp);
         const now = new Date();
-        const sameDay =
-            date.getFullYear() === now.getFullYear() &&
-            date.getMonth() === now.getMonth() &&
-            date.getDate() === now.getDate();
+        const sameDay = isSameCalendarDay(timestamp, now.getTime());
         return sameDay
             ? date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
             : date.toLocaleDateString([], { month: "short", day: "numeric" });
+    }
+
+    function formatClockOnly(timestamp: number): string {
+        return new Date(timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
     }
 
     function formatSize(bytes: number | null): string {
@@ -222,6 +385,10 @@
 
     function attachmentKey(threadId: string, timestamp: number, index: number): string {
         return `${threadId}:${timestamp}:${index}`;
+    }
+
+    function specialMediaKey(threadId: string, timestamp: number, kind: string): string {
+        return `${threadId}:${timestamp}:special:${kind}`;
     }
 
     function trackObjectUrl(url: string): string {
@@ -272,16 +439,33 @@
                 return "video/webm";
             case "mov":
                 return "video/quicktime";
+            case "ogg":
+            case "opus":
+                return "audio/ogg";
+            case "mp3":
+                return "audio/mpeg";
+            case "m4a":
+            case "aac":
+                return "audio/mp4";
+            case "wav":
+                return "audio/wav";
             default:
                 return "";
         }
     }
 
     function previewLabelForMessage(msg: SignalMessage): string {
+        if (msg.is_deleted) {
+            return msg.deleted_by_me ? "You deleted this message" : "This message was deleted";
+        }
         if (msg.body) return msg.body;
+        if (msg.sticker) return msg.sticker.emoji ? `${msg.sticker.emoji} Sticker` : "Sticker";
+        if (msg.is_view_once) return "View-once media";
         const first = msg.attachments[0];
         if (!first) return "Message";
         const extra = msg.attachments.length - 1;
+        if (first.is_voice_note) return "Voice message";
+        if (first.is_audio) return extra > 0 ? `Audio (+${extra})` : "Audio";
         if (first.is_gif) return extra > 0 ? `GIF (+${extra})` : "GIF";
         if (first.is_image) return extra > 0 ? `Photo (+${extra})` : "Photo";
         if (first.is_video) return extra > 0 ? `Video (+${extra})` : "Video";
@@ -325,11 +509,16 @@
             if (!job || job.key in attachmentPreviews) continue;
             mediaWorkers += 1;
             attachmentBusy = { ...attachmentBusy, [job.key]: true };
-            void signalGetAttachment(job.threadId, job.timestamp, job.index)
+            const loader = job.specialKind
+                ? signalGetSpecialMedia(job.threadId, job.timestamp, job.specialKind)
+                : signalGetAttachment(job.threadId, job.timestamp, job.index ?? 0);
+            void loader
                 .then((data) => {
-                    const uri = data.content_type.toLowerCase().startsWith("video/")
-                        ? createBlobUrlFromBase64(data.data_base64, data.content_type)
-                        : `data:${data.content_type};base64,${data.data_base64}`;
+                    const ct = data.content_type.toLowerCase();
+                    const uri =
+                        ct.startsWith("video/") || ct.startsWith("audio/")
+                            ? createBlobUrlFromBase64(data.data_base64, data.content_type)
+                            : `data:${data.content_type};base64,${data.data_base64}`;
                     attachmentPreviews = { ...attachmentPreviews, [job.key]: uri };
                 })
                 .catch(() => {})
@@ -347,11 +536,47 @@
     function ensureMediaAttachments(list: SignalMessage[]) {
         for (let i = list.length - 1; i >= 0; i--) {
             const msg = list[i];
+            if (msg.is_deleted) continue;
+
+            if (msg.sticker?.has_data) {
+                const key = specialMediaKey(msg.thread_id, msg.timestamp, "sticker");
+                if (!(key in attachmentPreviews) && !attachmentQueued.has(key)) {
+                    attachmentQueued.add(key);
+                    mediaQueue.push({
+                        threadId: msg.thread_id,
+                        timestamp: msg.timestamp,
+                        specialKind: "sticker",
+                        key,
+                    });
+                }
+            }
+
+            if (msg.previews && msg.previews.length > 0) {
+                msg.previews.forEach((preview, pIdx) => {
+                    if (!preview.has_image) return;
+                    const kind = `preview:${pIdx}`;
+                    const key = specialMediaKey(msg.thread_id, msg.timestamp, kind);
+                    if (!(key in attachmentPreviews) && !attachmentQueued.has(key)) {
+                        attachmentQueued.add(key);
+                        mediaQueue.push({
+                            threadId: msg.thread_id,
+                            timestamp: msg.timestamp,
+                            specialKind: kind,
+                            key,
+                        });
+                    }
+                });
+            }
+
+            // Never auto-load view-once media until the user explicitly opens it.
+            if (msg.is_view_once) continue;
+
             for (const att of msg.attachments) {
                 const shouldAutoLoad =
                     att.is_image ||
                     att.is_gif ||
-                    (att.is_video && (att.size === null || att.size <= MAX_AUTO_VIDEO_BYTES));
+                    ((att.is_video || att.is_audio || att.is_voice_note) &&
+                        (att.size === null || att.size <= MAX_AUTO_MEDIA_BYTES));
                 if (!shouldAutoLoad) continue;
                 const key = attachmentKey(msg.thread_id, msg.timestamp, att.index);
                 if (key in attachmentPreviews || attachmentQueued.has(key)) continue;
@@ -374,6 +599,43 @@
         }
     }
 
+    async function jumpToMessage(targetTimestamp: number) {
+        if (!selectedThreadId) return;
+        const threadId = selectedThreadId;
+        let attempts = 0;
+        while (
+            !messages.some((m) => m.timestamp === targetTimestamp) &&
+            hasMoreMessages &&
+            attempts < 6
+        ) {
+            attempts += 1;
+            await loadOlderMessages();
+            if (selectedThreadId !== threadId) return;
+        }
+        await tick();
+        const row = messageListEl?.querySelector<HTMLElement>(
+            `[data-msg-ts="${targetTimestamp}"]`,
+        );
+        if (row) {
+            row.scrollIntoView({ behavior: "smooth", block: "center" });
+            highlightedTs = targetTimestamp;
+            if (highlightTimer) clearTimeout(highlightTimer);
+            highlightTimer = setTimeout(() => {
+                if (highlightedTs === targetTimestamp) highlightedTs = null;
+            }, 2200);
+        }
+    }
+
+    async function ensureGroupMembersLoaded(threadId: string) {
+        if (groupMembersByThread[threadId]) return;
+        try {
+            const info = await signalGetGroupInfo(threadId);
+            groupMembersByThread = { ...groupMembersByThread, [threadId]: info.members };
+        } catch {
+            // Group info may not be locally populated yet.
+        }
+    }
+
     async function refreshThreads() {
         threadsLoading = true;
         try {
@@ -383,6 +645,7 @@
                 threads.filter(
                     (t) =>
                         !t.is_archived &&
+                        !t.is_blocked &&
                         (t.is_pinned || t.last_timestamp !== null || t.unread_count > 0 || t.marked_unread),
                 ),
                 25,
@@ -412,9 +675,62 @@
         }
     }
 
-    async function selectThread(threadId: string) {
+    function stopOutgoingTyping() {
+        if (typingStopTimer) {
+            clearTimeout(typingStopTimer);
+            typingStopTimer = null;
+        }
+        if (typingSentThreadId) {
+            const prev = typingSentThreadId;
+            typingSentThreadId = null;
+            lastTypingSentAt = 0;
+            void signalSendTyping(prev, false).catch(() => {});
+        }
+    }
+
+    function notifyTypingActivity() {
+        const threadId = selectedThreadId;
+        if (!threadId || editTarget || selectedThread?.is_blocked || selectedThread?.is_note_to_self) {
+            return;
+        }
+        if (!draft.trim()) {
+            stopOutgoingTyping();
+            return;
+        }
+        const now = Date.now();
+        if (typingSentThreadId !== threadId || now - lastTypingSentAt > 8000) {
+            typingSentThreadId = threadId;
+            lastTypingSentAt = now;
+            void signalSendTyping(threadId, true).catch(() => {});
+        }
+        if (typingStopTimer) clearTimeout(typingStopTimer);
+        typingStopTimer = setTimeout(() => {
+            stopOutgoingTyping();
+        }, 5000);
+    }
+
+    async function selectThread(threadId: string, jumpToTs: number | null = null) {
+        if (selectedThreadId && selectedThreadId !== threadId) {
+            if (!editTarget) {
+                draftsByThread[selectedThreadId] = draft;
+                draftMentionsByThread[selectedThreadId] = draftMentions;
+            }
+            replyByThread[selectedThreadId] = replyTarget;
+            stopOutgoingTyping();
+        }
+
         selectedThreadId = threadId;
+        draft = draftsByThread[threadId] ?? "";
+        draftMentions = draftMentionsByThread[threadId] ?? [];
+        replyTarget = replyByThread[threadId] ?? null;
+        editTarget = null;
+        mentionOpen = false;
         reactionPickerMsgId = null;
+        deleteMenuMsgId = null;
+        chatMenuOpen = false;
+        inChatSearchOpen = false;
+        inChatQuery = "";
+        inChatResults = [];
         customReactionInput = "";
         gifPickerOpen = false;
         mediaQueue.length = 0;
@@ -422,15 +738,26 @@
         actionError = null;
         messagesLoading = true;
         hasMoreMessages = false;
+
         const target = threads.find((t) => t.thread_id === threadId);
-        if (target) ensureAvatars([target]);
+        if (target) {
+            ensureAvatars([target]);
+            if (target.is_group) {
+                void ensureGroupMembersLoaded(threadId);
+            }
+        }
+
         try {
             const loaded = await signalGetMessages(threadId, PAGE_SIZE, null);
             if (selectedThreadId !== threadId) return;
             messages = loaded;
             hasMoreMessages = loaded.length >= PAGE_SIZE;
             ensureMediaAttachments(loaded);
-            await scrollToBottom();
+            if (jumpToTs !== null) {
+                await jumpToMessage(jumpToTs);
+            } else {
+                await scrollToBottom();
+            }
             await signalMarkRead(threadId);
             threads = threads.map((t) =>
                 t.thread_id === threadId ? { ...t, unread_count: 0, marked_unread: false } : t,
@@ -446,6 +773,7 @@
         if (!selectedThread) return;
         const threadId = selectedThread.thread_id;
         const nextUnread = !(selectedThread.marked_unread || selectedThread.unread_count > 0);
+        chatMenuOpen = false;
         try {
             await signalSetUnread(threadId, nextUnread);
             threads = threads.map((t) =>
@@ -453,6 +781,55 @@
                     ? { ...t, marked_unread: nextUnread, unread_count: nextUnread ? t.unread_count : 0 }
                     : t,
             );
+            flashHeaderSaved();
+        } catch (err) {
+            actionError = `${err}`;
+        }
+    }
+
+    async function updateSelectedThreadFlag(patch: {
+        pinned?: boolean;
+        archived?: boolean;
+        muted?: boolean;
+        blocked?: boolean;
+    }) {
+        if (!selectedThread) return;
+        const threadId = selectedThread.thread_id;
+        chatMenuOpen = false;
+        actionError = null;
+        try {
+            await signalUpdateThreadState({ threadId, ...patch });
+            threads = sortThreads(
+                threads.map((t) =>
+                    t.thread_id === threadId
+                        ? {
+                              ...t,
+                              is_pinned: patch.pinned ?? t.is_pinned,
+                              is_archived: patch.archived ?? t.is_archived,
+                              is_muted: patch.muted ?? t.is_muted,
+                              is_blocked: patch.blocked ?? t.is_blocked,
+                          }
+                        : t,
+                ),
+            );
+            flashHeaderSaved();
+        } catch (err) {
+            actionError = `${err}`;
+        }
+    }
+
+    async function handleExpireTimerChange(event: Event) {
+        if (!selectedThread) return;
+        const select = event.currentTarget as HTMLSelectElement;
+        const seconds = Number(select.value) || 0;
+        const threadId = selectedThread.thread_id;
+        actionError = null;
+        try {
+            const applied = await signalSetExpireTimer(threadId, seconds);
+            threads = threads.map((t) =>
+                t.thread_id === threadId ? { ...t, expire_timer: applied } : t,
+            );
+            flashHeaderSaved();
         } catch (err) {
             actionError = `${err}`;
         }
@@ -493,12 +870,14 @@
             actionError = `Only the first ${MAX_PENDING_ATTACHMENTS} attachments were kept.`;
         }
         pendingAttachments = [...pendingAttachments, ...accepted];
+        if (!canToggleViewOnce) sendAsViewOnce = false;
     }
 
     function removePendingAttachment(id: string) {
         const target = pendingAttachments.find((att) => att.id === id);
         if (target) revokeObjectUrl(target.previewUrl);
         pendingAttachments = pendingAttachments.filter((att) => att.id !== id);
+        if (!canToggleViewOnce) sendAsViewOnce = false;
     }
 
     function clearPendingAttachments() {
@@ -506,12 +885,61 @@
             revokeObjectUrl(att.previewUrl);
         }
         pendingAttachments = [];
+        sendAsViewOnce = false;
     }
 
     function togglePendingGif(id: string) {
         pendingAttachments = pendingAttachments.map((att) =>
             att.id === id ? { ...att, isGif: !att.isGif } : att,
         );
+    }
+
+    function readFilesToPending(files: File[]) {
+        if (files.length === 0) return;
+        actionError = null;
+        for (const file of files) {
+            const seq = ++pendingSeq;
+            const mime = file.type || guessMimeFromFileName(file.name) || "application/octet-stream";
+            const ext = mime.split("/")[1]?.split(";")[0] || "bin";
+            const isVideo = mime.startsWith("video/");
+            const isImage = mime.startsWith("image/");
+            const isAudio = mime.startsWith("audio/");
+            const defaultName =
+                !file.name || file.name === "image.png"
+                    ? `${isVideo ? "clip" : isAudio ? "audio" : mime === "image/gif" ? "gif" : "file"}-${seq}.${ext}`
+                    : file.name;
+            const isGif = mime === "image/gif" || (isVideo && /gif/i.test(defaultName));
+            const mediaPreviewUrl = isVideo ? trackObjectUrl(URL.createObjectURL(file)) : undefined;
+
+            const reader = new FileReader();
+            reader.onload = () => {
+                const result = typeof reader.result === "string" ? reader.result : "";
+                const comma = result.indexOf(",");
+                if (comma < 0) {
+                    revokeObjectUrl(mediaPreviewUrl);
+                    return;
+                }
+                const b64 = result.slice(comma + 1);
+                appendPendingAttachments([
+                    {
+                        id: `att-${seq}`,
+                        fileName: defaultName,
+                        contentType: mime,
+                        dataBase64: b64,
+                        previewUrl: isImage ? result : mediaPreviewUrl,
+                        isImage,
+                        isVideo,
+                        isAudio,
+                        isGif,
+                    },
+                ]);
+            };
+            reader.onerror = () => {
+                revokeObjectUrl(mediaPreviewUrl);
+                actionError = `Unable to read file "${defaultName}".`;
+            };
+            reader.readAsDataURL(file);
+        }
     }
 
     async function handlePickAttachment(asGif = false) {
@@ -532,6 +960,8 @@
                 const fileName = filePath.split(/[\\/]/).pop() || "attachment";
                 const contentType = guessMimeFromFileName(fileName);
                 const isVideo = contentType.startsWith("video/");
+                const isImage = contentType.startsWith("image/");
+                const isAudio = contentType.startsWith("audio/");
                 const isGif =
                     asGif || contentType === "image/gif" || (isVideo && /gif/i.test(fileName));
                 return {
@@ -539,7 +969,9 @@
                     filePath,
                     fileName,
                     contentType: contentType || undefined,
+                    isImage,
                     isVideo,
+                    isAudio,
                     isGif,
                 };
             });
@@ -561,48 +993,189 @@
         }
         if (files.length === 0) return;
         event.preventDefault();
-        actionError = null;
+        readFilesToPending(files);
+    }
 
-        for (const file of files) {
-            const seq = ++pendingSeq;
-            const mime = file.type || guessMimeFromFileName(file.name) || "image/png";
-            const ext = mime.split("/")[1]?.split(";")[0] || "png";
-            const isVideo = mime.startsWith("video/");
-            const isImage = mime.startsWith("image/");
-            const defaultName =
-                !file.name || file.name === "image.png"
-                    ? `${isVideo ? "clip" : mime === "image/gif" ? "gif" : "screenshot"}-${seq}.${ext}`
-                    : file.name;
-            const isGif = mime === "image/gif" || (isVideo && /gif/i.test(defaultName));
-            const videoPreviewUrl = isVideo ? trackObjectUrl(URL.createObjectURL(file)) : undefined;
+    function handleDragEnter(event: DragEvent) {
+        if (!selectedThreadId || !event.dataTransfer?.types.includes("Files")) return;
+        event.preventDefault();
+        dragDepth += 1;
+        dragActive = true;
+    }
 
-            const reader = new FileReader();
-            reader.onload = () => {
-                const result = typeof reader.result === "string" ? reader.result : "";
-                const comma = result.indexOf(",");
-                if (comma < 0) {
-                    revokeObjectUrl(videoPreviewUrl);
-                    return;
-                }
-                const b64 = result.slice(comma + 1);
-                appendPendingAttachments([
-                    {
-                        id: `att-${seq}`,
-                        fileName: defaultName,
-                        contentType: mime,
-                        dataBase64: b64,
-                        previewUrl: isImage ? result : videoPreviewUrl,
-                        isVideo,
-                        isGif,
-                    },
-                ]);
-            };
-            reader.onerror = () => {
-                revokeObjectUrl(videoPreviewUrl);
-                actionError = `Unable to read pasted file "${defaultName}".`;
-            };
-            reader.readAsDataURL(file);
+    function handleDragOver(event: DragEvent) {
+        if (!selectedThreadId || !event.dataTransfer?.types.includes("Files")) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "copy";
+    }
+
+    function handleDragLeave(event: DragEvent) {
+        if (!dragActive) return;
+        event.preventDefault();
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (dragDepth === 0) dragActive = false;
+    }
+
+    function handleDrop(event: DragEvent) {
+        if (!selectedThreadId) return;
+        event.preventDefault();
+        dragDepth = 0;
+        dragActive = false;
+        const files = Array.from(event.dataTransfer?.files ?? []);
+        if (files.length > 0) {
+            readFilesToPending(files);
         }
+    }
+
+    // Voice note recording via MediaRecorder
+    function cleanupRecorder() {
+        if (recordingTimer) {
+            clearInterval(recordingTimer);
+            recordingTimer = null;
+        }
+        if (recordingStream) {
+            for (const track of recordingStream.getTracks()) {
+                track.stop();
+            }
+            recordingStream = null;
+        }
+        mediaRecorder = null;
+        recordingVoice = false;
+        recordingSeconds = 0;
+    }
+
+    async function startVoiceRecording() {
+        if (!selectedThreadId || sending || recordingVoice) return;
+        if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+            actionError = "Microphone recording is not available in this WebView.";
+            return;
+        }
+        actionError = null;
+        try {
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            const preferredTypes = [
+                "audio/ogg;codecs=opus",
+                "audio/webm;codecs=opus",
+                "audio/mp4",
+                "audio/webm",
+            ];
+            const mimeType = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) || "";
+            const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+            recordingStream = stream;
+            mediaRecorder = recorder;
+            recordingChunks = [];
+            recordingCancelled = false;
+            recordingSeconds = 0;
+            recordingVoice = true;
+
+            recorder.ondataavailable = (ev) => {
+                if (ev.data.size > 0) recordingChunks.push(ev.data);
+            };
+            recorder.onstop = () => {
+                const cancelled = recordingCancelled;
+                const chunks = [...recordingChunks];
+                const rawMime = recorder.mimeType || mimeType || "audio/ogg";
+                const baseMime = rawMime.split(";")[0] || "audio/ogg";
+                cleanupRecorder();
+                if (cancelled || chunks.length === 0) return;
+
+                const blob = new Blob(chunks, { type: baseMime });
+                const ext = baseMime.includes("ogg")
+                    ? "ogg"
+                    : baseMime.includes("mp4")
+                      ? "m4a"
+                      : "webm";
+                const seq = ++pendingSeq;
+                const fileName = `voice-message-${seq}.${ext}`;
+                const reader = new FileReader();
+                reader.onload = () => {
+                    const result = typeof reader.result === "string" ? reader.result : "";
+                    const comma = result.indexOf(",");
+                    if (comma < 0) return;
+                    appendPendingAttachments([
+                        {
+                            id: `att-${seq}`,
+                            fileName,
+                            contentType: baseMime,
+                            dataBase64: result.slice(comma + 1),
+                            isAudio: true,
+                            isVoiceNote: true,
+                        },
+                    ]);
+                };
+                reader.readAsDataURL(blob);
+            };
+            recorder.start(250);
+            recordingTimer = setInterval(() => {
+                recordingSeconds += 1;
+            }, 1000);
+        } catch (err) {
+            cleanupRecorder();
+            actionError = `Unable to access microphone: ${err}`;
+        }
+    }
+
+    function stopVoiceRecording(cancel = false) {
+        if (!mediaRecorder) {
+            cleanupRecorder();
+            return;
+        }
+        recordingCancelled = cancel;
+        if (mediaRecorder.state !== "inactive") {
+            mediaRecorder.stop();
+        } else {
+            cleanupRecorder();
+        }
+    }
+
+    async function openViewOnceMedia(msg: SignalMessage) {
+        if (msg.is_view_once_viewed) return;
+        const att = msg.attachments[0];
+        if (!att) return;
+        const key = attachmentKey(msg.thread_id, msg.timestamp, att.index);
+        if (attachmentBusy[key]) return;
+        actionError = null;
+        attachmentBusy = { ...attachmentBusy, [key]: true };
+        try {
+            const data = await signalGetAttachment(msg.thread_id, msg.timestamp, att.index);
+            const isVideo = att.is_video || data.content_type.toLowerCase().startsWith("video/");
+            const url = isVideo
+                ? createBlobUrlFromBase64(data.data_base64, data.content_type)
+                : `data:${data.content_type};base64,${data.data_base64}`;
+            lightbox = {
+                url,
+                isVideo,
+                isGif: att.is_gif,
+                viewOnce: { threadId: msg.thread_id, timestamp: msg.timestamp },
+            };
+        } catch (err) {
+            actionError = `${err}`;
+        } finally {
+            const nextBusy = { ...attachmentBusy };
+            delete nextBusy[key];
+            attachmentBusy = nextBusy;
+        }
+    }
+
+    function closeLightbox() {
+        const current = lightbox;
+        lightbox = null;
+        if (!current?.viewOnce) return;
+        const { threadId, timestamp } = current.viewOnce;
+        revokeObjectUrl(current.url);
+        const key = attachmentKey(threadId, timestamp, 0);
+        if (key in attachmentPreviews) {
+            const next = { ...attachmentPreviews };
+            revokeObjectUrl(next[key]);
+            delete next[key];
+            attachmentPreviews = next;
+        }
+        messages = messages.map((m) =>
+            m.thread_id === threadId && m.timestamp === timestamp
+                ? { ...m, is_view_once_viewed: true, attachments: [] }
+                : m,
+        );
+        void signalMarkViewOnceViewed(threadId, timestamp).catch(() => {});
     }
 
     async function openOrDownloadAttachment(msg: SignalMessage, att: SignalAttachment) {
@@ -612,7 +1185,7 @@
         attachmentBusy = { ...attachmentBusy, [key]: true };
         try {
             const data = await signalGetAttachment(msg.thread_id, msg.timestamp, att.index);
-            if (att.is_video) {
+            if (att.is_video || att.is_audio || att.is_voice_note) {
                 const blobUrl = createBlobUrlFromBase64(data.data_base64, data.content_type);
                 attachmentPreviews = { ...attachmentPreviews, [key]: blobUrl };
                 return;
@@ -701,6 +1274,137 @@
         void handleToggleReaction(msg, firstGrapheme);
     }
 
+    function startReplyTo(msg: SignalMessage) {
+        editTarget = null;
+        reactionPickerMsgId = null;
+        deleteMenuMsgId = null;
+        replyTarget = {
+            id: msg.timestamp,
+            authorId: msg.sender_id,
+            authorName: msg.is_outgoing ? "You" : msg.sender_name,
+            text: previewLabelForMessage(msg).slice(0, 200),
+        };
+        if (selectedThreadId) {
+            replyByThread[selectedThreadId] = replyTarget;
+        }
+        composerEl?.focus();
+    }
+
+    function startEditMessage(msg: SignalMessage) {
+        if (!msg.is_outgoing || msg.is_deleted) return;
+        replyTarget = null;
+        reactionPickerMsgId = null;
+        deleteMenuMsgId = null;
+        editTarget = {
+            timestamp: msg.timestamp,
+            originalBody: msg.body,
+        };
+        draft = msg.body;
+        draftMentions = [];
+        void tick().then(() => composerEl?.focus());
+    }
+
+    function cancelEditOrReply() {
+        if (editTarget) {
+            editTarget = null;
+            draft = selectedThreadId ? (draftsByThread[selectedThreadId] ?? "") : "";
+            draftMentions = selectedThreadId ? (draftMentionsByThread[selectedThreadId] ?? []) : [];
+        } else if (replyTarget) {
+            replyTarget = null;
+            if (selectedThreadId) replyByThread[selectedThreadId] = null;
+        }
+    }
+
+    async function handleCopyMessage(msg: SignalMessage) {
+        const text = msg.body.trim();
+        if (!text) return;
+        try {
+            await navigator.clipboard.writeText(text);
+            copiedMsgId = msg.id;
+            if (copiedTimer) clearTimeout(copiedTimer);
+            copiedTimer = setTimeout(() => {
+                if (copiedMsgId === msg.id) copiedMsgId = null;
+            }, 1500);
+        } catch (err) {
+            actionError = `Unable to copy text: ${err}`;
+        }
+    }
+
+    async function handleDeleteMessage(msg: SignalMessage, forEveryone: boolean) {
+        if (deleteBusy[msg.id]) return;
+        deleteMenuMsgId = null;
+        actionError = null;
+        deleteBusy = { ...deleteBusy, [msg.id]: true };
+        try {
+            await signalDeleteMessage(msg.thread_id, msg.timestamp, forEveryone);
+            if (!forEveryone) {
+                messages = messages.filter(
+                    (m) => !(m.thread_id === msg.thread_id && m.timestamp === msg.timestamp),
+                );
+            } else {
+                messages = messages.map((m) =>
+                    m.thread_id === msg.thread_id && m.timestamp === msg.timestamp
+                        ? {
+                              ...m,
+                              id: `${m.timestamp}:deleted`,
+                              body: "",
+                              attachments: [],
+                              reactions: [],
+                              quote: null,
+                              body_ranges: [],
+                              previews: [],
+                              sticker: null,
+                              is_edited: false,
+                              is_deleted: true,
+                              deleted_by_me: true,
+                              is_outgoing: true,
+                          }
+                        : m,
+                );
+            }
+        } catch (err) {
+            actionError = `${err}`;
+        } finally {
+            const next = { ...deleteBusy };
+            delete next[msg.id];
+            deleteBusy = next;
+        }
+    }
+
+    async function handleForwardToThread(toThreadId: string) {
+        const source = forwardTarget;
+        if (!source || forwardingBusy) return;
+        forwardingBusy = true;
+        actionError = null;
+        try {
+            const sent = await signalForwardMessage(source.thread_id, source.timestamp, toThreadId);
+            forwardTarget = null;
+            if (selectedThreadId === toThreadId && !messages.some((m) => m.id === sent.id)) {
+                messages = [...messages, sent];
+                ensureMediaAttachments([sent]);
+                await scrollToBottom();
+            }
+            const preview = previewLabelForMessage(sent);
+            threads = sortThreads(
+                threads.map((t) =>
+                    t.thread_id === toThreadId
+                        ? {
+                              ...t,
+                              is_archived: false,
+                              last_message: preview,
+                              last_timestamp: sent.timestamp,
+                          }
+                        : t,
+                ),
+            );
+            flashHeaderSaved();
+        } catch (err) {
+            actionError = `${err}`;
+        } finally {
+            forwardingBusy = false;
+        }
+    }
+
     async function handleStartLinking() {
         actionError = null;
         statusError = null;
@@ -716,31 +1420,150 @@
         }
     }
 
+    function updateMentionPopupState() {
+        if (!selectedThread?.is_group || !composerEl) {
+            mentionOpen = false;
+            return;
+        }
+        const cursor = composerEl.selectionStart ?? draft.length;
+        const prefix = draft.slice(0, cursor);
+        const atIdx = prefix.lastIndexOf("@");
+        if (atIdx < 0) {
+            mentionOpen = false;
+            return;
+        }
+        if (atIdx > 0 && !/\s/.test(prefix[atIdx - 1])) {
+            mentionOpen = false;
+            return;
+        }
+        const query = prefix.slice(atIdx + 1);
+        if (query.length > 32 || /[\r\n]/.test(query)) {
+            mentionOpen = false;
+            return;
+        }
+        mentionStartIdx = atIdx;
+        mentionQuery = query;
+        mentionActiveIdx = 0;
+        mentionOpen = true;
+    }
+
+    function insertMention(member: SignalGroupMember) {
+        if (!composerEl || mentionStartIdx < 0) return;
+        const cursor = composerEl.selectionStart ?? draft.length;
+        const before = draft.slice(0, mentionStartIdx);
+        const after = draft.slice(cursor);
+        const inserted = `@${member.name} `;
+        draft = `${before}${inserted}${after}`;
+        if (!draftMentions.some((m) => m.id === member.id && m.name === member.name)) {
+            draftMentions = [...draftMentions, { id: member.id, name: member.name }];
+        }
+        mentionOpen = false;
+        mentionStartIdx = -1;
+        mentionQuery = "";
+        const nextPos = before.length + inserted.length;
+        void tick().then(() => {
+            composerEl?.focus();
+            composerEl?.setSelectionRange(nextPos, nextPos);
+        });
+    }
+
+    function handleComposerInput() {
+        updateMentionPopupState();
+        notifyTypingActivity();
+    }
+
     async function handleSend() {
         const threadId = selectedThreadId;
-        const body = draft.trim();
+        const rawBody = draft.trim();
+        const currentEdit = editTarget;
+
+        if (!threadId || sending) return;
+
+        if (currentEdit) {
+            if (!rawBody) return;
+            actionError = null;
+            sending = true;
+            const encoded = encodeMentionsForSend(rawBody, draftMentions);
+            try {
+                const edited = await signalEditMessage(
+                    threadId,
+                    currentEdit.timestamp,
+                    encoded.body,
+                    encoded.bodyRanges,
+                );
+                messages = messages.map((m) =>
+                    m.thread_id === threadId && m.timestamp === edited.target_timestamp
+                        ? {
+                              ...m,
+                              body: edited.body,
+                              body_ranges: edited.body_ranges,
+                              is_edited: true,
+                          }
+                        : m,
+                );
+                editTarget = null;
+                draft = draftsByThread[threadId] ?? "";
+                draftMentions = draftMentionsByThread[threadId] ?? [];
+            } catch (err) {
+                actionError = `${err}`;
+            } finally {
+                sending = false;
+            }
+            return;
+        }
+
         const staged = [...pendingAttachments];
-        if (!threadId || (!body && staged.length === 0) || sending) return;
+        const stagedViewOnce = sendAsViewOnce && canToggleViewOnce;
+        const activeReply = replyTarget;
+        const activeMentions = [...draftMentions];
+
+        if (!rawBody && staged.length === 0) return;
         actionError = null;
         sending = true;
+        stopOutgoingTyping();
         draft = "";
+        draftMentions = [];
+        draftsByThread[threadId] = "";
+        draftMentionsByThread[threadId] = [];
+        replyTarget = null;
+        replyByThread[threadId] = null;
         pendingAttachments = [];
+        sendAsViewOnce = false;
+        mentionOpen = false;
+
+        const encoded = encodeMentionsForSend(rawBody, activeMentions);
+        const quotePayload = activeReply
+            ? {
+                  id: activeReply.id,
+                  authorId: activeReply.authorId,
+                  text: activeReply.text,
+              }
+            : null;
+
         try {
             const sent =
                 staged.length > 0
                     ? await signalSendAttachment({
                           threadId,
-                          body: body || null,
+                          body: encoded.body || null,
+                          quote: quotePayload,
+                          bodyRanges: encoded.bodyRanges,
+                          isViewOnce: stagedViewOnce,
                           attachments: staged.map((att) => ({
                               filePath: att.filePath ?? null,
                               fileName: att.fileName,
                               contentType: att.contentType ?? null,
                               dataBase64: att.dataBase64 ?? null,
                               isGif: !!att.isGif,
+                              isVoiceNote: !!att.isVoiceNote,
                           })),
                       })
-                    : await signalSendMessage(threadId, body);
-            if (staged.length > 0) {
+                    : await signalSendMessage(threadId, encoded.body, {
+                          quote: quotePayload,
+                          bodyRanges: encoded.bodyRanges,
+                      });
+
+            if (staged.length > 0 && !stagedViewOnce) {
                 const preloaded: Record<string, string> = {};
                 for (let idx = 0; idx < staged.length; idx++) {
                     const preview = staged[idx]?.previewUrl;
@@ -755,7 +1578,10 @@
                 if (Object.keys(preloaded).length > 0) {
                     attachmentPreviews = { ...attachmentPreviews, ...preloaded };
                 }
+            } else {
+                for (const att of staged) revokeObjectUrl(att.previewUrl);
             }
+
             if (selectedThreadId === threadId && !messages.some((m) => m.id === sent.id)) {
                 messages = [...messages, sent];
                 ensureMediaAttachments([sent]);
@@ -777,8 +1603,11 @@
                 ),
             );
         } catch (err) {
-            draft = body;
+            draft = rawBody;
+            draftMentions = activeMentions;
+            replyTarget = activeReply;
             pendingAttachments = staged;
+            sendAsViewOnce = stagedViewOnce;
             actionError = `${err}`;
         } finally {
             sending = false;
@@ -819,9 +1648,106 @@
     }
 
     function onComposerKeydown(event: KeyboardEvent) {
+        if (mentionOpen && mentionCandidates.length > 0) {
+            if (event.key === "ArrowDown") {
+                event.preventDefault();
+                mentionActiveIdx = (mentionActiveIdx + 1) % mentionCandidates.length;
+                return;
+            }
+            if (event.key === "ArrowUp") {
+                event.preventDefault();
+                mentionActiveIdx =
+                    (mentionActiveIdx - 1 + mentionCandidates.length) % mentionCandidates.length;
+                return;
+            }
+            if (event.key === "Enter" || event.key === "Tab") {
+                event.preventDefault();
+                insertMention(mentionCandidates[mentionActiveIdx]);
+                return;
+            }
+            if (event.key === "Escape") {
+                event.preventDefault();
+                mentionOpen = false;
+                return;
+            }
+        }
+        if (event.key === "Escape" && (editTarget || replyTarget)) {
+            event.preventDefault();
+            cancelEditOrReply();
+            return;
+        }
         if (event.key === "Enter" && !event.shiftKey) {
             event.preventDefault();
             void handleSend();
+        }
+    }
+
+    function scheduleGlobalMessageSearch() {
+        if (globalSearchTimer) clearTimeout(globalSearchTimer);
+        const q = filterQuery.trim();
+        if (sidebarSearchMode !== "messages" || q.length < 2) {
+            globalSearchResults = [];
+            globalSearching = false;
+            return;
+        }
+        globalSearching = true;
+        globalSearchTimer = setTimeout(async () => {
+            try {
+                const hits = await signalSearchMessages(q, null, 40);
+                if (filterQuery.trim() === q && sidebarSearchMode === "messages") {
+                    globalSearchResults = hits;
+                }
+            } catch (err) {
+                actionError = `${err}`;
+            } finally {
+                globalSearching = false;
+            }
+        }, 220);
+    }
+
+    function scheduleInChatSearch() {
+        if (inChatSearchTimer) clearTimeout(inChatSearchTimer);
+        const q = inChatQuery.trim();
+        const threadId = selectedThreadId;
+        if (!inChatSearchOpen || !threadId || q.length < 1) {
+            inChatResults = [];
+            inChatSearching = false;
+            return;
+        }
+        inChatSearching = true;
+        inChatSearchTimer = setTimeout(async () => {
+            try {
+                const hits = await signalSearchMessages(q, threadId, 30);
+                if (inChatQuery.trim() === q && selectedThreadId === threadId) {
+                    inChatResults = hits;
+                }
+            } catch (err) {
+                actionError = `${err}`;
+            } finally {
+                inChatSearching = false;
+            }
+        }, 200);
+    }
+
+    async function handleGroupCreated(thread: SignalThreadSummary) {
+        threads = sortThreads([thread, ...threads.filter((t) => t.thread_id !== thread.thread_id)]);
+        await selectThread(thread.thread_id);
+    }
+
+    async function handleGroupUpdated(info: SignalGroupInfo) {
+        groupMembersByThread = { ...groupMembersByThread, [info.thread_id]: info.members };
+        threads = threads.map((t) =>
+            t.thread_id === info.thread_id
+                ? { ...t, title: info.title, expire_timer: info.expire_timer }
+                : t,
+        );
+    }
+
+    async function handleGroupLeft(threadId: string) {
+        threads = threads.filter((t) => t.thread_id !== threadId);
+        if (selectedThreadId === threadId) {
+            selectedThreadId = null;
+            messages = [];
         }
     }
 
@@ -832,6 +1758,8 @@
         unlinkingBusy = true;
         actionError = null;
         try {
+            stopVoiceRecording(true);
+            stopOutgoingTyping();
             await signalUnlink();
             avatarQueue.length = 0;
             avatarInFlight.clear();
@@ -841,13 +1769,22 @@
             clearPendingAttachments();
             revokeAllObjectUrls();
             draft = "";
+            draftsByThread = {};
+            draftMentions = [];
+            draftMentionsByThread = {};
+            replyTarget = null;
+            replyByThread = {};
+            editTarget = null;
             gifPickerOpen = false;
             reactionPickerMsgId = null;
+            deleteMenuMsgId = null;
             customReactionInput = "";
             threads = [];
             messages = [];
             avatars = {};
             attachmentPreviews = {};
+            typingByThread = {};
+            groupMembersByThread = {};
             selectedThreadId = null;
             linkingUri = null;
             linkingQrSvg = null;
@@ -896,6 +1833,8 @@
                         linkingQrSvg = null;
                         void refreshThreads();
                     } else if (payload.status === "unlinked") {
+                        stopVoiceRecording(true);
+                        stopOutgoingTyping();
                         avatarQueue.length = 0;
                         avatarInFlight.clear();
                         mediaQueue.length = 0;
@@ -955,10 +1894,88 @@
                 }),
             );
             unlisteners.push(
+                await onSignalMessageDeleted((payload) => {
+                    if (selectedThreadId === payload.thread_id) {
+                        if (payload.hard_delete) {
+                            messages = messages.filter((m) => m.timestamp !== payload.timestamp);
+                        } else {
+                            messages = messages.map((m) =>
+                                m.timestamp === payload.timestamp
+                                    ? {
+                                          ...m,
+                                          id: `${m.timestamp}:deleted`,
+                                          body: "",
+                                          attachments: [],
+                                          reactions: [],
+                                          quote: null,
+                                          body_ranges: [],
+                                          previews: [],
+                                          sticker: null,
+                                          is_edited: false,
+                                          is_deleted: true,
+                                          deleted_by_me: payload.deleted_by_me,
+                                          is_outgoing: payload.deleted_by_me,
+                                      }
+                                    : m,
+                            );
+                        }
+                    }
+                }),
+            );
+            unlisteners.push(
+                await onSignalMessageEdited((payload) => {
+                    if (selectedThreadId === payload.thread_id) {
+                        messages = messages.map((m) =>
+                            m.timestamp === payload.target_timestamp
+                                ? {
+                                      ...m,
+                                      body: payload.body,
+                                      body_ranges: payload.body_ranges,
+                                      is_edited: true,
+                                  }
+                                : m,
+                        );
+                    }
+                }),
+            );
+            unlisteners.push(
+                await onSignalTypingUpdated((payload) => {
+                    const timerKey = `${payload.thread_id}:${payload.sender_id}`;
+                    const existing = typingExpiryTimers.get(timerKey);
+                    if (existing) {
+                        clearTimeout(existing);
+                        typingExpiryTimers.delete(timerKey);
+                    }
+                    const current = { ...(typingByThread[payload.thread_id] ?? {}) };
+                    if (payload.started) {
+                        current[payload.sender_id] = payload.sender_name || "Someone";
+                        typingByThread = { ...typingByThread, [payload.thread_id]: current };
+                        const timer = setTimeout(() => {
+                            typingExpiryTimers.delete(timerKey);
+                            const nextThread = { ...(typingByThread[payload.thread_id] ?? {}) };
+                            delete nextThread[payload.sender_id];
+                            typingByThread = { ...typingByThread, [payload.thread_id]: nextThread };
+                        }, 15000);
+                        typingExpiryTimers.set(timerKey, timer);
+                    } else {
+                        delete current[payload.sender_id];
+                        typingByThread = { ...typingByThread, [payload.thread_id]: current };
+                    }
+                }),
+            );
+            unlisteners.push(
                 await onSignalMessageReceived((payload) => {
                     const { thread_id, message } = payload;
                     const isOpen = selectedThreadId === thread_id;
                     const isVisibleOpen = active && isOpen;
+
+                    // Clear sender typing indicator upon receiving their message
+                    if (!message.is_outgoing && typingByThread[thread_id]?.[message.sender_id]) {
+                        const nextThread = { ...typingByThread[thread_id] };
+                        delete nextThread[message.sender_id];
+                        typingByThread = { ...typingByThread, [thread_id]: nextThread };
+                    }
+
                     if (isOpen && !messages.some((m) => m.id === message.id)) {
                         messages = [...messages, message];
                         ensureMediaAttachments([message]);
@@ -1009,6 +2026,15 @@
     });
 
     onDestroy(() => {
+        stopVoiceRecording(true);
+        stopOutgoingTyping();
+        if (headerSavedTimer) clearTimeout(headerSavedTimer);
+        if (highlightTimer) clearTimeout(highlightTimer);
+        if (copiedTimer) clearTimeout(copiedTimer);
+        if (globalSearchTimer) clearTimeout(globalSearchTimer);
+        if (inChatSearchTimer) clearTimeout(inChatSearchTimer);
+        for (const t of typingExpiryTimers.values()) clearTimeout(t);
+        typingExpiryTimers.clear();
         avatarQueue.length = 0;
         mediaQueue.length = 0;
         revokeAllObjectUrls();
@@ -1037,6 +2063,7 @@
 
 {#snippet threadRow(thread: SignalThreadSummary)}
     {@const isUnread = thread.unread_count > 0 || thread.marked_unread}
+    {@const typers = Object.values(typingByThread[thread.thread_id] ?? {})}
     <button
         class="thread-row"
         class:selected={thread.thread_id === selectedThreadId}
@@ -1054,6 +2081,14 @@
                         <span class="pin-mark" title="Pinned">📌</span>
                     {/if}
                     <span class="title-text">{thread.title}</span>
+                    {#if thread.is_muted}
+                        <span class="meta-icon" title="Muted">🔕</span>
+                    {/if}
+                    {#if thread.expire_timer > 0}
+                        <span class="meta-icon" title={`Disappearing: ${formatExpireTimer(thread.expire_timer)}`}>
+                            ⏱
+                        </span>
+                    {/if}
                     {#if thread.is_group}
                         <span class="group-pill">Group</span>
                     {/if}
@@ -1061,17 +2096,106 @@
                 <span class="thread-time">{formatTime(thread.last_timestamp)}</span>
             </div>
             <div class="thread-foot">
-                <span class="thread-preview">{thread.last_message ?? "Start conversation"}</span>
+                {#if typers.length > 0}
+                    <span class="thread-preview typing-preview">
+                        {typers.length === 1 ? `${typers[0]} is typing…` : "Typing…"}
+                    </span>
+                {:else}
+                    <span class="thread-preview">{thread.last_message ?? "Start conversation"}</span>
+                {/if}
                 {#if thread.unread_count > 0}
-                    <span class="thread-unread">
+                    <span class="thread-unread" class:muted={thread.is_muted}>
                         {thread.unread_count > 99 ? "99+" : thread.unread_count}
                     </span>
                 {:else if thread.marked_unread}
-                    <span class="unread-dot" title="Marked unread"></span>
+                    <span class="unread-dot" class:muted={thread.is_muted} title="Marked unread"></span>
                 {/if}
             </div>
         </div>
     </button>
+{/snippet}
+
+{#snippet messageToolbar(msg: SignalMessage)}
+    <div
+        class="msg-actions"
+        class:open={reactionPickerMsgId === msg.id || deleteMenuMsgId === msg.id}
+    >
+        {#if !msg.is_deleted}
+            <button
+                class="action-trigger"
+                class:open={reactionPickerMsgId === msg.id}
+                type="button"
+                title="Add reaction"
+                aria-label="Add reaction"
+                disabled={!!reactionBusy[msg.id]}
+                onclick={() => {
+                    deleteMenuMsgId = null;
+                    reactionPickerMsgId = reactionPickerMsgId === msg.id ? null : msg.id;
+                    customReactionInput = "";
+                }}
+            >
+                ☺
+            </button>
+            <button
+                class="action-trigger"
+                type="button"
+                title="Reply"
+                aria-label="Reply"
+                onclick={() => startReplyTo(msg)}
+            >
+                ↩
+            </button>
+            {#if msg.is_outgoing && !msg.is_view_once && !msg.sticker}
+                <button
+                    class="action-trigger"
+                    type="button"
+                    title="Edit message"
+                    aria-label="Edit message"
+                    onclick={() => startEditMessage(msg)}
+                >
+                    ✎
+                </button>
+            {/if}
+            {#if msg.body}
+                <button
+                    class="action-trigger"
+                    type="button"
+                    title={copiedMsgId === msg.id ? "Copied!" : "Copy text"}
+                    aria-label="Copy text"
+                    onclick={() => void handleCopyMessage(msg)}
+                >
+                    {copiedMsgId === msg.id ? "✓" : "⎘"}
+                </button>
+            {/if}
+            <button
+                class="action-trigger"
+                type="button"
+                title="Forward message"
+                aria-label="Forward message"
+                onclick={() => {
+                    reactionPickerMsgId = null;
+                    deleteMenuMsgId = null;
+                    forwardTarget = msg;
+                }}
+            >
+                ↪
+            </button>
+        {/if}
+        <button
+            class="action-trigger danger"
+            class:open={deleteMenuMsgId === msg.id}
+            type="button"
+            title="Delete message"
+            aria-label="Delete message"
+            disabled={!!deleteBusy[msg.id]}
+            onclick={() => {
+                reactionPickerMsgId = null;
+                deleteMenuMsgId = deleteMenuMsgId === msg.id ? null : msg.id;
+            }}
+        >
+            🗑
+        </button>
+    </div>
 {/snippet}
 
 <div class="signal-root">
@@ -1136,9 +2260,21 @@
                         class="search-input"
                         type="search"
                         bind:value={filterQuery}
-                        placeholder="Search chats & contacts…"
-                        aria-label="Search Signal conversations and contacts"
+                        oninput={scheduleGlobalMessageSearch}
+                        placeholder={sidebarSearchMode === "messages"
+                            ? "Search all messages…"
+                            : "Search chats & contacts…"}
+                        aria-label="Search Signal conversations and messages"
                     />
+                    <button
+                        class="ghost-btn"
+                        type="button"
+                        title="Create new Signal group"
+                        aria-label="Create new Signal group"
+                        onclick={() => (groupModalMode = "create")}
+                    >
+                        👥
+                    </button>
                     <button
                         class="ghost-btn"
                         class:active={showContactsDrawer}
@@ -1159,8 +2295,60 @@
                     </button>
                 </div>
 
+                {#if isSearching || sidebarSearchMode === "messages"}
+                    <div class="search-mode-tabs">
+                        <button
+                            class="mode-tab"
+                            class:active={sidebarSearchMode === "chats"}
+                            type="button"
+                            onclick={() => {
+                                sidebarSearchMode = "chats";
+                                globalSearchResults = [];
+                            }}
+                        >
+                            Chats
+                        </button>
+                        <button
+                            class="mode-tab"
+                            class:active={sidebarSearchMode === "messages"}
+                            type="button"
+                            onclick={() => {
+                                sidebarSearchMode = "messages";
+                                scheduleGlobalMessageSearch();
+                            }}
+                        >
+                            Messages
+                        </button>
+                    </div>
+                {/if}
+
                 <div class="thread-list" role="listbox" aria-label="Signal conversations">
-                    {#if threadsLoading && threads.length === 0}
+                    {#if sidebarSearchMode === "messages"}
+                        {#if filterQuery.trim().length < 2}
+                            <p class="empty-note">Type at least 2 characters to search messages.</p>
+                        {:else if globalSearching}
+                            <p class="empty-note">Searching message history…</p>
+                        {:else if globalSearchResults.length === 0}
+                            <p class="empty-note">No matching messages found.</p>
+                        {:else}
+                            {#each globalSearchResults as hit (`${hit.thread_id}:${hit.timestamp}`)}
+                                <button
+                                    class="search-hit-row"
+                                    type="button"
+                                    onclick={() => void selectThread(hit.thread_id, hit.timestamp)}
+                                >
+                                    <div class="hit-head">
+                                        <span class="hit-title">{hit.thread_title}</span>
+                                        <span class="thread-time">{formatTime(hit.timestamp)}</span>
+                                    </div>
+                                    <div class="hit-snippet">
+                                        <span class="hit-sender">{hit.sender_name}:</span>
+                                        {hit.body}
+                                    </div>
+                                </button>
+                            {/each}
+                        {/if}
+                    {:else if threadsLoading && threads.length === 0}
                         <p class="empty-note">Loading conversations…</p>
                     {:else if filteredThreads.length === 0}
                         <p class="empty-note">No matching conversations or contacts.</p>
@@ -1210,33 +2398,173 @@
                                 {/each}
                             {/if}
                         {/if}
+
+                        {#if blockedThreads.length > 0}
+                            <button
+                                class="section-toggle"
+                                type="button"
+                                onclick={() => (showBlocked = !showBlocked)}
+                            >
+                                {showBlocked ? "▾" : "▸"} Blocked ({blockedThreads.length})
+                            </button>
+                            {#if showBlocked || isSearching}
+                                {#each blockedThreads as thread (thread.thread_id)}
+                                    {@render threadRow(thread)}
+                                {/each}
+                            {/if}
+                        {/if}
                     {/if}
                 </div>
             </aside>
 
-            <main class="chat-main">
+            <main
+                class="chat-main"
+                class:drag-over={dragActive}
+                ondragenter={handleDragEnter}
+                ondragover={handleDragOver}
+                ondragleave={handleDragLeave}
+                ondrop={handleDrop}
+            >
                 <header class="chat-header">
                     <div class="header-copy">
                         {#if selectedThread}
                             {@render avatarBadge(selectedThread, true)}
                         {/if}
-                        <h3>{selectedThread ? selectedThread.title : "Signal"}</h3>
-                        {#if status === "error"}
-                            <span class="status-warn" title={statusError ?? "Reconnecting"}>Reconnecting…</span>
-                        {/if}
+                        <div class="header-titles">
+                            <div class="header-title-row">
+                                <h3>{selectedThread ? selectedThread.title : "Signal"}</h3>
+                                {#if headerSavedBadge}
+                                    <span class="saved-toast">Saved</span>
+                                {/if}
+                                {#if status === "error"}
+                                    <span class="status-warn" title={statusError ?? "Reconnecting"}>
+                                        Reconnecting…
+                                    </span>
+                                {/if}
+                            </div>
+                            {#if activeTypersLabel}
+                                <span class="header-typing">{activeTypersLabel}</span>
+                            {/if}
+                        </div>
                     </div>
                     <div class="header-actions">
                         {#if selectedThread}
+                            <label class="timer-select-wrap" title="Disappearing messages timer">
+                                <span class="timer-icon" aria-hidden="true">⏱</span>
+                                <select
+                                    class="timer-select"
+                                    aria-label="Disappearing messages timer"
+                                    value={selectedThread.expire_timer}
+                                    onchange={handleExpireTimerChange}
+                                >
+                                    {#each EXPIRE_OPTIONS as opt (opt.seconds)}
+                                        <option value={opt.seconds}>{opt.label}</option>
+                                    {/each}
+                                </select>
+                            </label>
+
                             <button
-                                class="secondary-btn compact"
+                                class="ghost-btn compact-icon"
+                                class:active={inChatSearchOpen}
                                 type="button"
-                                onclick={toggleSelectedUnread}
-                                title="Toggle unread status"
+                                title="Search inside this conversation"
+                                aria-label="Search inside this conversation"
+                                onclick={() => {
+                                    inChatSearchOpen = !inChatSearchOpen;
+                                    if (!inChatSearchOpen) {
+                                        inChatQuery = "";
+                                        inChatResults = [];
+                                    }
+                                }}
                             >
-                                {selectedThread.marked_unread || selectedThread.unread_count > 0
-                                    ? "Mark read"
-                                    : "Mark unread"}
+                                🔍
                             </button>
+
+                            {#if selectedThread.is_group}
+                                <button
+                                    class="ghost-btn compact-icon"
+                                    type="button"
+                                    title="Group info and members"
+                                    aria-label="Group info and members"
+                                    onclick={() => (groupModalMode = "manage")}
+                                >
+                                    👥
+                                </button>
+                            {/if}
+
+                            <div class="menu-anchor">
+                                <button
+                                    class="ghost-btn compact-icon"
+                                    class:active={chatMenuOpen}
+                                    type="button"
+                                    title="Conversation options"
+                                    aria-label="Conversation options"
+                                    aria-expanded={chatMenuOpen}
+                                    onclick={() => (chatMenuOpen = !chatMenuOpen)}
+                                >
+                                    ⋯
+                                </button>
+                                {#if chatMenuOpen}
+                                    <div class="chat-menu" role="menu">
+                                        <button
+                                            class="menu-item"
+                                            type="button"
+                                            role="menuitem"
+                                            onclick={() =>
+                                                void updateSelectedThreadFlag({
+                                                    pinned: !selectedThread.is_pinned,
+                                                })}
+                                        >
+                                            {selectedThread.is_pinned ? "Unpin chat" : "Pin chat"}
+                                        </button>
+                                        <button
+                                            class="menu-item"
+                                            type="button"
+                                            role="menuitem"
+                                            onclick={() =>
+                                                void updateSelectedThreadFlag({
+                                                    muted: !selectedThread.is_muted,
+                                                })}
+                                        >
+                                            {selectedThread.is_muted ? "Unmute notifications" : "Mute notifications"}
+                                        </button>
+                                        <button
+                                            class="menu-item"
+                                            type="button"
+                                            role="menuitem"
+                                            onclick={toggleSelectedUnread}
+                                        >
+                                            {selectedThread.marked_unread || selectedThread.unread_count > 0
+                                                ? "Mark read"
+                                                : "Mark unread"}
+                                        </button>
+                                        <button
+                                            class="menu-item"
+                                            type="button"
+                                            role="menuitem"
+                                            onclick={() =>
+                                                void updateSelectedThreadFlag({
+                                                    archived: !selectedThread.is_archived,
+                                                })}
+                                        >
+                                            {selectedThread.is_archived ? "Unarchive chat" : "Archive chat"}
+                                        </button>
+                                        {#if !selectedThread.is_note_to_self}
+                                            <button
+                                                class="menu-item danger"
+                                                type="button"
+                                                role="menuitem"
+                                                onclick={() =>
+                                                    void updateSelectedThreadFlag({
+                                                        blocked: !selectedThread.is_blocked,
+                                                    })}
+                                            >
+                                                {selectedThread.is_blocked ? "Unblock" : "Block conversation"}
+                                            </button>
+                                        {/if}
+                                    </div>
+                                {/if}
+                            </div>
                         {/if}
                         <button
                             class="danger-btn"
@@ -1249,11 +2577,69 @@
                     </div>
                 </header>
 
+                {#if inChatSearchOpen && selectedThread}
+                    <div class="inchat-search-bar">
+                        <input
+                            class="inchat-search-input"
+                            type="search"
+                            bind:value={inChatQuery}
+                            oninput={scheduleInChatSearch}
+                            placeholder="Find in this conversation…"
+                            aria-label="Find in this conversation"
+                        />
+                        <span class="inchat-search-count">
+                            {#if inChatSearching}
+                                Searching…
+                            {:else if inChatQuery.trim()}
+                                {inChatResults.length} hit{inChatResults.length === 1 ? "" : "s"}
+                            {/if}
+                        </span>
+                        <button
+                            class="ghost-btn small"
+                            type="button"
+                            onclick={() => {
+                                inChatSearchOpen = false;
+                                inChatQuery = "";
+                                inChatResults = [];
+                            }}
+                        >
+                            ✕
+                        </button>
+                    </div>
+                    {#if inChatResults.length > 0}
+                        <div class="inchat-results">
+                            {#each inChatResults as hit (hit.timestamp)}
+                                <button
+                                    class="inchat-hit"
+                                    type="button"
+                                    onclick={() => void jumpToMessage(hit.timestamp)}
+                                >
+                                    <span class="hit-sender">{hit.sender_name}:</span>
+                                    <span class="hit-text">{hit.body}</span>
+                                    <span class="thread-time">{formatTime(hit.timestamp)}</span>
+                                </button>
+                            {/each}
+                        </div>
+                    {/if}
+                {/if}
+
                 {#if syncBanner}
                     <div class="banner-info">{syncBanner}</div>
                 {/if}
                 {#if actionError}
                     <div class="banner-error">{actionError}</div>
+                {/if}
+                {#if selectedThread?.is_blocked}
+                    <div class="banner-blocked">
+                        <span>This conversation is blocked.</span>
+                        <button
+                            class="secondary-btn compact"
+                            type="button"
+                            onclick={() => void updateSelectedThreadFlag({ blocked: false })}
+                        >
+                            Unblock
+                        </button>
+                    </div>
                 {/if}
 
                 {#if !selectedThread}
@@ -1277,175 +2663,323 @@
                         {:else if messages.length === 0}
                             <p class="empty-note">No messages in this conversation yet.</p>
                         {:else}
-                            {#each messages as msg (msg.id)}
-                                <div class="msg-row" class:outgoing={msg.is_outgoing}>
+                            {#each messages as msg, msgIdx (msg.id)}
+                                {#if msgIdx === 0 || !isSameCalendarDay(messages[msgIdx - 1].timestamp, msg.timestamp)}
+                                    <div class="date-divider">
+                                        <span>{formatDateSeparator(msg.timestamp)}</span>
+                                    </div>
+                                {/if}
+
+                                <div
+                                    class="msg-row"
+                                    class:outgoing={msg.is_outgoing}
+                                    class:jump-highlight={highlightedTs === msg.timestamp}
+                                    data-msg-ts={msg.timestamp}
+                                >
                                     <div class="msg-col">
                                         <div class="msg-line">
                                             {#if msg.is_outgoing}
-                                                <button
-                                                    class="react-trigger"
-                                                    class:open={reactionPickerMsgId === msg.id}
-                                                    type="button"
-                                                    title="Add reaction"
-                                                    aria-label="Add reaction"
-                                                    disabled={!!reactionBusy[msg.id]}
-                                                    onclick={() => {
-                                                        reactionPickerMsgId =
-                                                            reactionPickerMsgId === msg.id ? null : msg.id;
-                                                        customReactionInput = "";
-                                                    }}
-                                                >
-                                                    ☺
-                                                </button>
+                                                {@render messageToolbar(msg)}
                                             {/if}
-                                            <div class="msg-bubble">
-                                                {#if !msg.is_outgoing && (selectedThread.is_group || msg.sender_name !== selectedThread.title)}
-                                                    <div class="msg-sender">{msg.sender_name}</div>
-                                                {/if}
 
-                                                {#if msg.attachments.length > 0}
-                                                    <div class="msg-attachments">
-                                                        {#each msg.attachments as att (att.index)}
-                                                            {@const previewKey = attachmentKey(msg.thread_id, msg.timestamp, att.index)}
-                                                            {@const previewUri = attachmentPreviews[previewKey]}
-                                                            {@const isBusy = !!attachmentBusy[previewKey]}
-                                                            {#if att.is_video && previewUri}
-                                                                {#if att.is_gif}
+                                            {#if msg.is_deleted}
+                                                <div class="msg-bubble deleted-bubble">
+                                                    <div class="deleted-text">
+                                                        ⊘ {msg.deleted_by_me
+                                                            ? "You deleted this message"
+                                                            : "This message was deleted"}
+                                                    </div>
+                                                    <div class="msg-meta">
+                                                        <span class="msg-time">{formatClockOnly(msg.timestamp)}</span>
+                                                    </div>
+                                                </div>
+                                            {:else}
+                                                <div
+                                                    class="msg-bubble"
+                                                    class:sticker-bubble={!!msg.sticker && !msg.body && msg.attachments.length === 0}
+                                                >
+                                                    {#if !msg.is_outgoing && (selectedThread.is_group || msg.sender_name !== selectedThread.title)}
+                                                        <div class="msg-sender">{msg.sender_name}</div>
+                                                    {/if}
+
+                                                    {#if msg.quote}
+                                                        <button
+                                                            class="msg-quote"
+                                                            type="button"
+                                                            onclick={() => void jumpToMessage(msg.quote!.id)}
+                                                        >
+                                                            <span class="quote-author">{msg.quote.author_name}</span>
+                                                            <span class="quote-text">
+                                                                {msg.quote.text || msg.quote.attachment_label || "Quoted message"}
+                                                            </span>
+                                                        </button>
+                                                    {/if}
+
+                                                    {#if msg.sticker}
+                                                        {@const stickerKey = specialMediaKey(msg.thread_id, msg.timestamp, "sticker")}
+                                                        {@const stickerUri = attachmentPreviews[stickerKey]}
+                                                        {#if stickerUri}
+                                                            <img
+                                                                class="msg-sticker"
+                                                                src={stickerUri}
+                                                                alt={msg.sticker.emoji || "Signal sticker"}
+                                                            />
+                                                        {:else}
+                                                            <div class="sticker-fallback">
+                                                                {msg.sticker.emoji || "Sticker"}
+                                                            </div>
+                                                        {/if}
+                                                    {/if}
+
+                                                    {#if msg.is_view_once}
+                                                        {#if msg.is_view_once_viewed}
+                                                            <div class="view-once-pill viewed">⊘ Viewed</div>
+                                                        {:else}
+                                                            {@const voAtt = msg.attachments[0]}
+                                                            {@const voKey = voAtt
+                                                                ? attachmentKey(msg.thread_id, msg.timestamp, voAtt.index)
+                                                                : ""}
+                                                            <button
+                                                                class="view-once-pill"
+                                                                type="button"
+                                                                disabled={!voAtt || !!attachmentBusy[voKey]}
+                                                                onclick={() => void openViewOnceMedia(msg)}
+                                                            >
+                                                                ① {attachmentBusy[voKey]
+                                                                    ? "Opening…"
+                                                                    : voAtt?.is_video
+                                                                      ? "View once video"
+                                                                      : "View once photo"}
+                                                            </button>
+                                                        {/if}
+                                                    {:else if msg.attachments.length > 0}
+                                                        <div class="msg-attachments">
+                                                            {#each msg.attachments as att (att.index)}
+                                                                {@const previewKey = attachmentKey(msg.thread_id, msg.timestamp, att.index)}
+                                                                {@const previewUri = attachmentPreviews[previewKey]}
+                                                                {@const isBusy = !!attachmentBusy[previewKey]}
+                                                                {#if (att.is_audio || att.is_voice_note) && previewUri}
+                                                                    <div class="audio-card">
+                                                                        <div class="audio-head">
+                                                                            <span class="audio-label">
+                                                                                {att.is_voice_note
+                                                                                    ? "🎤 Voice message"
+                                                                                    : `🎵 ${att.file_name || "Audio"}`}
+                                                                            </span>
+                                                                            <button
+                                                                                class="ghost-btn small"
+                                                                                type="button"
+                                                                                title="Download audio"
+                                                                                onclick={() => downloadAttachmentFile(msg, att)}
+                                                                            >
+                                                                                ↓
+                                                                            </button>
+                                                                        </div>
+                                                                        <audio class="msg-audio" controls src={previewUri}></audio>
+                                                                    </div>
+                                                                {:else if att.is_video && previewUri}
+                                                                    {#if att.is_gif}
+                                                                        <button
+                                                                            class="image-preview-btn media-frame"
+                                                                            type="button"
+                                                                            onclick={() =>
+                                                                                (lightbox = {
+                                                                                    url: previewUri,
+                                                                                    isVideo: true,
+                                                                                    isGif: true,
+                                                                                })}
+                                                                        >
+                                                                            <video
+                                                                                class="msg-video"
+                                                                                src={previewUri}
+                                                                                autoplay
+                                                                                loop
+                                                                                muted
+                                                                                playsinline
+                                                                            ></video>
+                                                                            <span class="media-badge">GIF</span>
+                                                                        </button>
+                                                                    {:else}
+                                                                        <div class="video-wrap">
+                                                                            <!-- svelte-ignore a11y_media_has_caption -->
+                                                                            <video
+                                                                                class="msg-video"
+                                                                                src={previewUri}
+                                                                                controls
+                                                                                playsinline
+                                                                                preload="metadata"
+                                                                            ></video>
+                                                                            <button
+                                                                                class="ghost-btn small video-dl-btn"
+                                                                                type="button"
+                                                                                title="Download video"
+                                                                                onclick={() => downloadAttachmentFile(msg, att)}
+                                                                            >
+                                                                                ↓
+                                                                            </button>
+                                                                        </div>
+                                                                    {/if}
+                                                                {:else if att.is_image && previewUri}
                                                                     <button
                                                                         class="image-preview-btn media-frame"
                                                                         type="button"
                                                                         onclick={() =>
                                                                             (lightbox = {
                                                                                 url: previewUri,
-                                                                                isVideo: true,
-                                                                                isGif: true,
+                                                                                isVideo: false,
+                                                                                isGif: att.is_gif,
                                                                             })}
                                                                     >
-                                                                        <video
-                                                                            class="msg-video"
+                                                                        <img
+                                                                            class="msg-image"
                                                                             src={previewUri}
-                                                                            autoplay
-                                                                            loop
-                                                                            muted
-                                                                            playsinline
-                                                                        ></video>
-                                                                        <span class="media-badge">GIF</span>
+                                                                            alt={att.file_name || "Signal image attachment"}
+                                                                        />
+                                                                        {#if att.is_gif}
+                                                                            <span class="media-badge">GIF</span>
+                                                                        {/if}
                                                                     </button>
                                                                 {:else}
-                                                                    <div class="video-wrap">
-                                                                        <!-- svelte-ignore a11y_media_has_caption -->
-                                                                        <video
-                                                                            class="msg-video"
-                                                                            src={previewUri}
-                                                                            controls
-                                                                            playsinline
-                                                                            preload="metadata"
-                                                                        ></video>
-                                                                        <button
-                                                                            class="ghost-btn small video-dl-btn"
-                                                                            type="button"
-                                                                            title="Download video"
-                                                                            onclick={() => downloadAttachmentFile(msg, att)}
-                                                                        >
-                                                                            ↓
-                                                                        </button>
-                                                                    </div>
+                                                                    <button
+                                                                        class="file-card"
+                                                                        type="button"
+                                                                        disabled={isBusy}
+                                                                        onclick={() => openOrDownloadAttachment(msg, att)}
+                                                                    >
+                                                                        <span class="file-icon">
+                                                                            {att.is_voice_note
+                                                                                ? "🎤"
+                                                                                : att.is_audio
+                                                                                  ? "🎵"
+                                                                                  : att.is_gif || att.is_video
+                                                                                    ? "🎞"
+                                                                                    : att.is_image
+                                                                                      ? "🖼"
+                                                                                      : "📎"}
+                                                                        </span>
+                                                                        <span class="file-meta">
+                                                                            <span class="file-name">
+                                                                                {att.file_name ||
+                                                                                    (att.is_voice_note
+                                                                                        ? "Voice message"
+                                                                                        : att.is_gif
+                                                                                          ? "GIF"
+                                                                                          : att.content_type)}
+                                                                            </span>
+                                                                            <span class="file-size">
+                                                                                {#if isBusy}
+                                                                                    Loading…
+                                                                                {:else if att.size}
+                                                                                    {formatSize(att.size)}
+                                                                                {/if}
+                                                                            </span>
+                                                                        </span>
+                                                                        <span class="file-dl">{isBusy ? "…" : "↓"}</span>
+                                                                    </button>
                                                                 {/if}
-                                                            {:else if att.is_image && previewUri}
-                                                                <button
-                                                                    class="image-preview-btn media-frame"
-                                                                    type="button"
-                                                                    onclick={() =>
-                                                                        (lightbox = {
-                                                                            url: previewUri,
-                                                                            isVideo: false,
-                                                                            isGif: att.is_gif,
-                                                                        })}
-                                                                >
-                                                                    <img
-                                                                        class="msg-image"
-                                                                        src={previewUri}
-                                                                        alt={att.file_name || "Signal image attachment"}
-                                                                    />
-                                                                    {#if att.is_gif}
-                                                                        <span class="media-badge">GIF</span>
-                                                                    {/if}
-                                                                </button>
-                                                            {:else}
-                                                                <button
-                                                                    class="file-card"
-                                                                    type="button"
-                                                                    disabled={isBusy}
-                                                                    onclick={() => openOrDownloadAttachment(msg, att)}
-                                                                >
-                                                                    <span class="file-icon">
-                                                                        {att.is_gif || att.is_video
-                                                                            ? "🎞"
-                                                                            : att.is_image
-                                                                              ? "🖼"
-                                                                              : "📎"}
-                                                                    </span>
-                                                                    <span class="file-meta">
-                                                                        <span class="file-name">
-                                                                            {att.file_name ||
-                                                                                (att.is_gif ? "GIF" : att.content_type)}
-                                                                        </span>
-                                                                        <span class="file-size">
-                                                                            {#if isBusy}
-                                                                                Loading…
-                                                                            {:else if att.size}
-                                                                                {formatSize(att.size)}
-                                                                            {/if}
-                                                                        </span>
-                                                                    </span>
-                                                                    <span class="file-dl">{isBusy ? "…" : "↓"}</span>
-                                                                </button>
-                                                            {/if}
-                                                        {/each}
-                                                    </div>
-                                                {/if}
-
-                                                {#if msg.body}
-                                                    <div class="msg-body">{msg.body}</div>
-                                                {/if}
-
-                                                <div class="msg-meta">
-                                                    <span class="msg-time">{formatTime(msg.timestamp)}</span>
-                                                    {#if msg.is_outgoing}
-                                                        <span
-                                                            class="msg-receipt"
-                                                            class:read={msg.delivery_status === "read"}
-                                                            title={msg.delivery_status}
-                                                        >
-                                                            {#if msg.delivery_status === "read"}
-                                                                ✓✓
-                                                            {:else if msg.delivery_status === "delivered"}
-                                                                ✓✓
-                                                            {:else}
-                                                                ✓
-                                                            {/if}
-                                                        </span>
+                                                            {/each}
+                                                        </div>
                                                     {/if}
+
+                                                    {#if msg.body}
+                                                        <SignalMessageBody
+                                                            body={msg.body}
+                                                            bodyRanges={msg.body_ranges}
+                                                            outgoing={msg.is_outgoing}
+                                                        />
+                                                    {/if}
+
+                                                    {#if msg.previews && msg.previews.length > 0}
+                                                        <div class="link-previews">
+                                                            {#each msg.previews as preview, pIdx (pIdx)}
+                                                                {@const pKey = specialMediaKey(msg.thread_id, msg.timestamp, `preview:${pIdx}`)}
+                                                                {@const pThumb = attachmentPreviews[pKey]}
+                                                                <button
+                                                                    class="link-preview-card"
+                                                                    type="button"
+                                                                    onclick={() => void openExternalUrl(preview.url)}
+                                                                >
+                                                                    {#if pThumb}
+                                                                        <img class="preview-thumb" src={pThumb} alt="" />
+                                                                    {/if}
+                                                                    <div class="preview-copy">
+                                                                        {#if preview.title}
+                                                                            <div class="preview-title">{preview.title}</div>
+                                                                        {/if}
+                                                                        {#if preview.description}
+                                                                            <div class="preview-desc">{preview.description}</div>
+                                                                        {/if}
+                                                                        <div class="preview-url">{preview.url}</div>
+                                                                    </div>
+                                                                </button>
+                                                            {/each}
+                                                        </div>
+                                                    {/if}
+
+                                                    <div class="msg-meta">
+                                                        {#if msg.expires_in_seconds > 0}
+                                                            <span
+                                                                class="msg-timer"
+                                                                title={`Disappears after ${formatExpireTimer(msg.expires_in_seconds)}`}
+                                                            >
+                                                                ⏱
+                                                            </span>
+                                                        {/if}
+                                                        {#if msg.is_edited}
+                                                            <span class="msg-edited">(edited)</span>
+                                                        {/if}
+                                                        <span class="msg-time">{formatClockOnly(msg.timestamp)}</span>
+                                                        {#if msg.is_outgoing}
+                                                            <span
+                                                                class="msg-receipt"
+                                                                class:read={msg.delivery_status === "read"}
+                                                                title={msg.delivery_status}
+                                                            >
+                                                                {#if msg.delivery_status === "read" || msg.delivery_status === "delivered"}
+                                                                    ✓✓
+                                                                {:else}
+                                                                    ✓
+                                                                {/if}
+                                                            </span>
+                                                        {/if}
+                                                    </div>
                                                 </div>
-                                            </div>
+                                            {/if}
+
                                             {#if !msg.is_outgoing}
-                                                <button
-                                                    class="react-trigger"
-                                                    class:open={reactionPickerMsgId === msg.id}
-                                                    type="button"
-                                                    title="Add reaction"
-                                                    aria-label="Add reaction"
-                                                    disabled={!!reactionBusy[msg.id]}
-                                                    onclick={() => {
-                                                        reactionPickerMsgId =
-                                                            reactionPickerMsgId === msg.id ? null : msg.id;
-                                                        customReactionInput = "";
-                                                    }}
-                                                >
-                                                    ☺
-                                                </button>
+                                                {@render messageToolbar(msg)}
                                             {/if}
                                         </div>
+
+                                        {#if deleteMenuMsgId === msg.id}
+                                            <div class="delete-popover" role="toolbar" aria-label="Delete message options">
+                                                <button
+                                                    class="delete-opt"
+                                                    type="button"
+                                                    disabled={!!deleteBusy[msg.id]}
+                                                    onclick={() => void handleDeleteMessage(msg, false)}
+                                                >
+                                                    Delete for me
+                                                </button>
+                                                {#if msg.is_outgoing && !msg.is_deleted}
+                                                    <button
+                                                        class="delete-opt danger"
+                                                        type="button"
+                                                        disabled={!!deleteBusy[msg.id]}
+                                                        onclick={() => void handleDeleteMessage(msg, true)}
+                                                    >
+                                                        Delete for everyone
+                                                    </button>
+                                                {/if}
+                                                <button
+                                                    class="delete-opt cancel"
+                                                    type="button"
+                                                    onclick={() => (deleteMenuMsgId = null)}
+                                                >
+                                                    Cancel
+                                                </button>
+                                            </div>
+                                        {/if}
 
                                         {#if reactionPickerMsgId === msg.id}
                                             <div class="reaction-picker" role="toolbar" aria-label="Choose reaction">
@@ -1480,7 +3014,7 @@
                                             </div>
                                         {/if}
 
-                                        {#if msg.reactions && msg.reactions.length > 0}
+                                        {#if msg.reactions && msg.reactions.length > 0 && !msg.is_deleted}
                                             <div class="msg-reactions">
                                                 {#each msg.reactions as reaction (reaction.emoji)}
                                                     <button
@@ -1505,7 +3039,35 @@
                         {/if}
                     </div>
 
+                    {#if dragActive}
+                        <div class="drop-overlay">
+                            <div class="drop-card">Drop files to attach to this Signal chat</div>
+                        </div>
+                    {/if}
+
                     <div class="composer-wrap">
+                        {#if activeTypersLabel}
+                            <div class="typing-bar">{activeTypersLabel}</div>
+                        {/if}
+
+                        {#if mentionOpen && mentionCandidates.length > 0}
+                            <div class="mention-popover" role="listbox" aria-label="Mention group member">
+                                {#each mentionCandidates as member, mIdx (member.id)}
+                                    <button
+                                        class="mention-opt"
+                                        class:active={mIdx === mentionActiveIdx}
+                                        type="button"
+                                        onmousedown={(e) => {
+                                            e.preventDefault();
+                                            insertMention(member);
+                                        }}
+                                    >
+                                        @{member.name}
+                                    </button>
+                                {/each}
+                            </div>
+                        {/if}
+
                         {#if gifPickerOpen}
                             <SignalGifPicker
                                 disabled={sending}
@@ -1515,7 +3077,39 @@
                             />
                         {/if}
 
-                        {#if pendingAttachments.length > 0}
+                        {#if editTarget}
+                            <div class="context-bar editing">
+                                <div class="context-copy">
+                                    <span class="context-label">Editing message</span>
+                                    <span class="context-snippet">{editTarget.originalBody}</span>
+                                </div>
+                                <button
+                                    class="ghost-btn small"
+                                    type="button"
+                                    title="Cancel editing (Esc)"
+                                    onclick={cancelEditOrReply}
+                                >
+                                    ✕
+                                </button>
+                            </div>
+                        {:else if replyTarget}
+                            <div class="context-bar">
+                                <div class="context-copy">
+                                    <span class="context-label">Replying to {replyTarget.authorName}</span>
+                                    <span class="context-snippet">{replyTarget.text}</span>
+                                </div>
+                                <button
+                                    class="ghost-btn small"
+                                    type="button"
+                                    title="Cancel reply (Esc)"
+                                    onclick={cancelEditOrReply}
+                                >
+                                    ✕
+                                </button>
+                            </div>
+                        {/if}
+
+                        {#if pendingAttachments.length > 0 && !editTarget}
                             <div class="pending-strip">
                                 <div class="pending-list">
                                     {#each pendingAttachments as att (att.id)}
@@ -1532,7 +3126,15 @@
                                             {:else if att.previewUrl}
                                                 <img class="pending-thumb" src={att.previewUrl} alt="" />
                                             {:else}
-                                                <span class="pending-icon">{att.isGif || att.isVideo ? "🎞" : "📎"}</span>
+                                                <span class="pending-icon">
+                                                    {att.isVoiceNote
+                                                        ? "🎤"
+                                                        : att.isAudio
+                                                          ? "🎵"
+                                                          : att.isGif || att.isVideo
+                                                            ? "🎞"
+                                                            : "📎"}
+                                                </span>
                                             {/if}
                                             <span class="pending-name" title={att.fileName}>{att.fileName}</span>
                                             {#if att.isVideo}
@@ -1549,6 +3151,8 @@
                                                 </button>
                                             {:else if att.isGif}
                                                 <span class="gif-tag">GIF</span>
+                                            {:else if att.isVoiceNote}
+                                                <span class="gif-tag">VOICE</span>
                                             {/if}
                                             <button
                                                 class="ghost-btn small pending-remove"
@@ -1561,6 +3165,17 @@
                                         </div>
                                     {/each}
                                 </div>
+                                {#if canToggleViewOnce}
+                                    <button
+                                        class="gif-toggle"
+                                        class:active={sendAsViewOnce}
+                                        type="button"
+                                        title="Send as View-Once photo or video"
+                                        onclick={() => (sendAsViewOnce = !sendAsViewOnce)}
+                                    >
+                                        ① Once
+                                    </button>
+                                {/if}
                                 {#if pendingAttachments.length > 1}
                                     <button
                                         class="ghost-btn small pending-clear"
@@ -1575,47 +3190,108 @@
                         {/if}
 
                         <div class="composer">
-                            <button
-                                class="ghost-btn attach-btn"
-                                type="button"
-                                title="Attach files, photos, or videos (multi-select supported)"
-                                onclick={() => handlePickAttachment(false)}
-                                disabled={sending}
-                            >
-                                📎
-                            </button>
-                            <button
-                                class="ghost-btn gif-btn"
-                                class:active={gifPickerOpen}
-                                type="button"
-                                title="Browse and send GIFs (KLIPY / GIPHY)"
-                                aria-expanded={gifPickerOpen}
-                                onclick={() => (gifPickerOpen = !gifPickerOpen)}
-                                disabled={sending}
-                            >
-                                GIF
-                            </button>
-                            <textarea
-                                rows="1"
-                                bind:value={draft}
-                                placeholder="Write a message or paste screenshots / GIFs…"
-                                onkeydown={onComposerKeydown}
-                                onpaste={handleComposerPaste}
-                                disabled={sending}
-                            ></textarea>
-                            <button
-                                class="primary-btn send-btn"
-                                type="button"
-                                onclick={handleSend}
-                                disabled={sending || (!draft.trim() && pendingAttachments.length === 0)}
-                            >
-                                {sending ? "Sending…" : "Send"}
-                            </button>
+                            {#if recordingVoice}
+                                <div class="voice-recording-bar">
+                                    <span class="rec-dot" aria-hidden="true">●</span>
+                                    <span class="rec-label">Recording voice message {formatDuration(recordingSeconds)}</span>
+                                    <button
+                                        class="secondary-btn compact"
+                                        type="button"
+                                        onclick={() => stopVoiceRecording(true)}
+                                    >
+                                        Cancel
+                                    </button>
+                                    <button
+                                        class="primary-btn"
+                                        type="button"
+                                        onclick={() => stopVoiceRecording(false)}
+                                    >
+                                        Attach
+                                    </button>
+                                </div>
+                            {:else}
+                                {#if !editTarget}
+                                    <button
+                                        class="ghost-btn attach-btn"
+                                        type="button"
+                                        title="Attach files, photos, or videos (multi-select or drag & drop)"
+                                        onclick={() => handlePickAttachment(false)}
+                                        disabled={sending}
+                                    >
+                                        📎
+                                    </button>
+                                    <button
+                                        class="ghost-btn gif-btn"
+                                        class:active={gifPickerOpen}
+                                        type="button"
+                                        title="Browse and send GIFs (KLIPY / GIPHY)"
+                                        aria-expanded={gifPickerOpen}
+                                        onclick={() => (gifPickerOpen = !gifPickerOpen)}
+                                        disabled={sending}
+                                    >
+                                        GIF
+                                    </button>
+                                    <button
+                                        class="ghost-btn attach-btn"
+                                        type="button"
+                                        title="Record a voice message"
+                                        aria-label="Record a voice message"
+                                        onclick={() => void startVoiceRecording()}
+                                        disabled={sending}
+                                    >
+                                        🎤
+                                    </button>
+                                {/if}
+                                <textarea
+                                    bind:this={composerEl}
+                                    rows="1"
+                                    bind:value={draft}
+                                    placeholder={editTarget
+                                        ? "Edit message (Enter to save, Esc to cancel)…"
+                                        : selectedThread.is_group
+                                          ? "Write a message, type @ to mention, or paste/drop files…"
+                                          : "Write a message or paste/drop files…"}
+                                    oninput={handleComposerInput}
+                                    onkeydown={onComposerKeydown}
+                                    onpaste={handleComposerPaste}
+                                    disabled={sending}
+                                ></textarea>
+                                <button
+                                    class="primary-btn send-btn"
+                                    type="button"
+                                    onclick={handleSend}
+                                    disabled={sending || (!draft.trim() && (!!editTarget || pendingAttachments.length === 0))}
+                                >
+                                    {sending ? "Saving…" : editTarget ? "Save" : "Send"}
+                                </button>
+                            {/if}
                         </div>
                     </div>
                 {/if}
             </main>
         </div>
+    {/if}
+
+    {#if groupModalMode}
+        <SignalGroupModal
+            mode={groupModalMode}
+            threadId={groupModalMode === "manage" ? selectedThreadId : null}
+            contacts={threads}
+            onCreated={handleGroupCreated}
+            onUpdated={handleGroupUpdated}
+            onLeft={handleGroupLeft}
+            onClose={() => (groupModalMode = null)}
+        />
+    {/if}
+
+    {#if forwardTarget}
+        <SignalForwardModal
+            {threads}
+            previewText={previewLabelForMessage(forwardTarget)}
+            busy={forwardingBusy}
+            onSelect={handleForwardToThread}
+            onClose={() => (forwardTarget = null)}
+        />
     {/if}
 
     {#if lightbox}
@@ -1624,9 +3300,12 @@
             role="dialog"
             aria-modal="true"
             tabindex="-1"
-            onclick={() => (lightbox = null)}
-            onkeydown={(e) => e.key === "Escape" && (lightbox = null)}
+            onclick={closeLightbox}
+            onkeydown={(e) => e.key === "Escape" && closeLightbox()}
         >
+            {#if lightbox.viewOnce}
+                <div class="lightbox-hint">View-once media · closes permanently when dismissed</div>
+            {/if}
             {#if lightbox.isVideo}
                 <!-- svelte-ignore a11y_media_has_caption -->
                 <video
@@ -1714,6 +3393,7 @@
 
     .field input,
     .search-input,
+    .inchat-search-input,
     .composer textarea {
         box-sizing: border-box;
         width: 100%;
@@ -1806,7 +3486,7 @@
     }
 
     .secondary-btn.compact {
-        padding: 6px 10px;
+        padding: 5px 10px;
         font-size: 12px;
     }
 
@@ -1833,6 +3513,12 @@
         place-items: center;
     }
 
+    .ghost-btn.compact-icon {
+        width: 30px;
+        height: 30px;
+        font-size: 13px;
+    }
+
     .ghost-btn.small {
         width: 26px;
         height: 26px;
@@ -1857,7 +3543,7 @@
         flex: 1;
         min-height: 0;
         display: grid;
-        grid-template-columns: 290px 1fr;
+        grid-template-columns: 300px 1fr;
     }
 
     .thread-sidebar {
@@ -1875,6 +3561,32 @@
         border-bottom: 1px solid var(--border);
     }
 
+    .search-mode-tabs {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 4px;
+        padding: 6px 10px;
+        border-bottom: 1px solid var(--border);
+    }
+
+    .mode-tab {
+        padding: 4px 8px;
+        border-radius: 6px;
+        border: 1px solid transparent;
+        background: transparent;
+        color: var(--muted);
+        font: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+    }
+
+    .mode-tab.active {
+        background: var(--card);
+        color: var(--text);
+        border-color: var(--border2);
+    }
+
     .thread-list {
         flex: 1;
         min-height: 0;
@@ -1883,6 +3595,54 @@
         display: flex;
         flex-direction: column;
         gap: 2px;
+    }
+
+    .search-hit-row {
+        width: 100%;
+        padding: 8px 10px;
+        border: 1px solid transparent;
+        border-radius: 8px;
+        background: transparent;
+        color: var(--text);
+        text-align: left;
+        cursor: pointer;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        font: inherit;
+    }
+
+    .search-hit-row:hover {
+        background: var(--hover);
+        border-color: var(--border);
+    }
+
+    .hit-head {
+        display: flex;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 12.5px;
+        font-weight: 600;
+    }
+
+    .hit-title {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .hit-snippet {
+        font-size: 12px;
+        color: var(--muted);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .hit-sender {
+        font-weight: 600;
+        color: var(--text2);
+        margin-right: 4px;
     }
 
     .section-label {
@@ -1984,7 +3744,7 @@
         min-width: 0;
         display: flex;
         align-items: center;
-        gap: 5px;
+        gap: 4px;
     }
 
     .thread-row.unread .thread-title {
@@ -1997,7 +3757,8 @@
         white-space: nowrap;
     }
 
-    .pin-mark {
+    .pin-mark,
+    .meta-icon {
         font-size: 11px;
         flex: none;
     }
@@ -2027,6 +3788,11 @@
         flex: 1;
     }
 
+    .typing-preview {
+        color: #4f9cff;
+        font-style: italic;
+    }
+
     .thread-row.unread .thread-preview {
         color: var(--text2);
         font-weight: 500;
@@ -2047,6 +3813,10 @@
         justify-content: center;
     }
 
+    .thread-unread.muted {
+        background: var(--muted2);
+    }
+
     .unread-dot {
         flex: none;
         width: 10px;
@@ -2055,7 +3825,12 @@
         background: #3a76f0;
     }
 
+    .unread-dot.muted {
+        background: var(--muted2);
+    }
+
     .chat-main {
+        position: relative;
         display: flex;
         flex-direction: column;
         min-height: 0;
@@ -2064,13 +3839,13 @@
     }
 
     .chat-header {
-        padding: 10px 16px;
+        padding: 8px 14px;
         border-bottom: 1px solid var(--border);
         background: var(--panel);
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 12px;
+        gap: 10px;
     }
 
     .header-copy {
@@ -2080,11 +3855,103 @@
         min-width: 0;
     }
 
-    .header-actions {
+    .header-titles {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+    }
+
+    .header-title-row {
         display: flex;
         align-items: center;
         gap: 8px;
+        min-width: 0;
+    }
+
+    .header-typing {
+        font-size: 11.5px;
+        color: #4f9cff;
+        font-style: italic;
+    }
+
+    .saved-toast {
+        font-size: 11px;
+        font-weight: 600;
+        padding: 1px 7px;
+        border-radius: 999px;
+        background: rgba(31, 143, 99, 0.22);
+        color: #2ecc71;
         flex: none;
+    }
+
+    .header-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex: none;
+    }
+
+    .timer-select-wrap {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        padding: 0 6px;
+        height: 30px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        font-size: 12px;
+        color: var(--muted);
+    }
+
+    .timer-select {
+        border: none;
+        background: transparent;
+        color: var(--text);
+        font: inherit;
+        font-size: 12px;
+        cursor: pointer;
+        outline: none;
+    }
+
+    .menu-anchor {
+        position: relative;
+    }
+
+    .chat-menu {
+        position: absolute;
+        top: calc(100% + 4px);
+        right: 0;
+        min-width: 170px;
+        padding: 4px;
+        border-radius: 10px;
+        background: var(--panel);
+        border: 1px solid var(--border2);
+        box-shadow: 0 10px 26px rgba(0, 0, 0, 0.32);
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        z-index: 30;
+    }
+
+    .menu-item {
+        text-align: left;
+        padding: 7px 10px;
+        border: none;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--text);
+        font: inherit;
+        font-size: 12.5px;
+        cursor: pointer;
+    }
+
+    .menu-item:hover {
+        background: var(--hover);
+    }
+
+    .menu-item.danger {
+        color: #ff7a7a;
     }
 
     .chat-header h3 {
@@ -2103,6 +3970,62 @@
         color: var(--accent);
     }
 
+    .inchat-search-bar {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 6px 14px;
+        background: var(--card);
+        border-bottom: 1px solid var(--border);
+    }
+
+    .inchat-search-input {
+        flex: 1;
+        padding: 6px 10px;
+    }
+
+    .inchat-search-count {
+        font-size: 11.5px;
+        color: var(--muted);
+        white-space: nowrap;
+    }
+
+    .inchat-results {
+        max-height: 150px;
+        overflow-y: auto;
+        border-bottom: 1px solid var(--border);
+        background: var(--panel);
+        display: flex;
+        flex-direction: column;
+    }
+
+    .inchat-hit {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 14px;
+        border: none;
+        border-bottom: 1px solid var(--border);
+        background: transparent;
+        color: var(--text);
+        font: inherit;
+        font-size: 12px;
+        text-align: left;
+        cursor: pointer;
+    }
+
+    .inchat-hit:hover {
+        background: var(--hover);
+    }
+
+    .hit-text {
+        flex: 1;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        color: var(--muted);
+    }
+
     .banner-info {
         padding: 7px 16px;
         background: rgba(58, 118, 240, 0.16);
@@ -2117,6 +4040,18 @@
         border-bottom: 1px solid rgba(226, 59, 59, 0.35);
         color: #ff8a8a;
         font-size: 12px;
+    }
+
+    .banner-blocked {
+        padding: 7px 16px;
+        background: rgba(226, 139, 59, 0.14);
+        border-bottom: 1px solid rgba(226, 139, 59, 0.35);
+        color: var(--text);
+        font-size: 12.5px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
     }
 
     .chat-empty {
@@ -2144,6 +4079,22 @@
         gap: 8px;
     }
 
+    .date-divider {
+        display: flex;
+        justify-content: center;
+        margin: 8px 0 4px;
+    }
+
+    .date-divider span {
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--muted);
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        padding: 2px 10px;
+    }
+
     .older-btn {
         align-self: center;
         margin-bottom: 6px;
@@ -2153,17 +4104,23 @@
     .msg-row {
         display: flex;
         justify-content: flex-start;
+        border-radius: 10px;
+        transition: background 0.3s ease;
     }
 
     .msg-row.outgoing {
         justify-content: flex-end;
     }
 
+    .msg-row.jump-highlight {
+        background: color-mix(in srgb, #3a76f0 22%, transparent);
+    }
+
     .msg-col {
         display: flex;
         flex-direction: column;
         align-items: flex-start;
-        max-width: min(580px, 84%);
+        max-width: min(600px, 86%);
         gap: 4px;
     }
 
@@ -2186,7 +4143,7 @@
         border: 1px solid var(--border);
         display: flex;
         flex-direction: column;
-        gap: 4px;
+        gap: 5px;
     }
 
     .msg-row.outgoing .msg-bubble {
@@ -2194,33 +4151,262 @@
         border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
     }
 
-    .react-trigger {
+    .msg-bubble.deleted-bubble {
+        background: transparent;
+        border-style: dashed;
+        border-color: var(--border2);
+    }
+
+    .msg-bubble.sticker-bubble {
+        background: transparent;
+        border-color: transparent;
+        padding: 2px;
+    }
+
+    .deleted-text {
+        font-size: 13px;
+        font-style: italic;
+        color: var(--muted);
+    }
+
+    .msg-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
         flex: none;
-        width: 26px;
-        height: 26px;
+        opacity: 0;
+        transition: opacity 0.12s ease;
+    }
+
+    .msg-row:hover .msg-actions,
+    .msg-row:focus-within .msg-actions,
+    .msg-actions.open {
+        opacity: 1;
+    }
+
+    .action-trigger {
+        width: 24px;
+        height: 24px;
         padding: 0;
         border: 1px solid var(--border);
         border-radius: 999px;
         background: var(--panel);
         color: var(--muted);
-        font-size: 14px;
+        font-size: 12px;
         line-height: 1;
         cursor: pointer;
-        opacity: 0;
-        transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+        display: grid;
+        place-items: center;
     }
 
-    .msg-row:hover .react-trigger,
-    .msg-row:focus-within .react-trigger,
-    .react-trigger.open {
-        opacity: 1;
-    }
-
-    .react-trigger:hover,
-    .react-trigger.open {
+    .action-trigger:hover,
+    .action-trigger.open {
         background: var(--hover);
         color: var(--text);
         border-color: var(--border2);
+    }
+
+    .action-trigger.danger:hover,
+    .action-trigger.danger.open {
+        color: #ff7a7a;
+        border-color: rgba(226, 59, 59, 0.5);
+    }
+
+    .delete-popover {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+        padding: 5px 8px;
+        border-radius: 10px;
+        background: var(--panel);
+        border: 1px solid var(--border2);
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+    }
+
+    .delete-opt {
+        padding: 4px 9px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: var(--card);
+        color: var(--text);
+        font: inherit;
+        font-size: 12px;
+        cursor: pointer;
+    }
+
+    .delete-opt:hover {
+        background: var(--hover);
+    }
+
+    .delete-opt.danger {
+        background: rgba(226, 59, 59, 0.16);
+        border-color: rgba(226, 59, 59, 0.5);
+        color: #ff8a8a;
+        font-weight: 600;
+    }
+
+    .delete-opt.cancel {
+        background: transparent;
+        color: var(--muted);
+    }
+
+    .msg-quote {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        padding: 5px 8px;
+        border: none;
+        border-left: 3px solid #3a76f0;
+        border-radius: 6px;
+        background: rgba(127, 127, 127, 0.14);
+        color: inherit;
+        text-align: left;
+        cursor: pointer;
+        font: inherit;
+        max-width: 100%;
+    }
+
+    .msg-quote:hover {
+        background: rgba(127, 127, 127, 0.22);
+    }
+
+    .quote-author {
+        font-size: 11px;
+        font-weight: 700;
+        color: #4f9cff;
+    }
+
+    .quote-text {
+        font-size: 12px;
+        color: var(--muted);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .msg-sticker {
+        width: 148px;
+        height: 148px;
+        object-fit: contain;
+        display: block;
+    }
+
+    .sticker-fallback {
+        font-size: 36px;
+        padding: 8px;
+    }
+
+    .view-once-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 7px 12px;
+        border-radius: 999px;
+        border: 1px solid color-mix(in srgb, #3a76f0 55%, var(--border));
+        background: color-mix(in srgb, #3a76f0 16%, transparent);
+        color: var(--text);
+        font: inherit;
+        font-size: 12.5px;
+        font-weight: 600;
+        cursor: pointer;
+    }
+
+    .view-once-pill.viewed {
+        border-color: var(--border);
+        background: transparent;
+        color: var(--muted);
+        font-style: italic;
+        font-weight: 400;
+        cursor: default;
+    }
+
+    .audio-card {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+        min-width: 220px;
+    }
+
+    .audio-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 12px;
+        font-weight: 600;
+    }
+
+    .msg-audio {
+        width: 240px;
+        max-width: 100%;
+        height: 32px;
+    }
+
+    .link-previews {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+    }
+
+    .link-preview-card {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        padding: 7px 8px;
+        border: 1px solid var(--border2);
+        border-radius: 8px;
+        background: var(--panel);
+        color: var(--text);
+        text-align: left;
+        cursor: pointer;
+        font: inherit;
+        max-width: 100%;
+    }
+
+    .link-preview-card:hover {
+        background: var(--hover);
+    }
+
+    .preview-thumb {
+        width: 54px;
+        height: 54px;
+        border-radius: 6px;
+        object-fit: cover;
+        flex: none;
+    }
+
+    .preview-copy {
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+    }
+
+    .preview-title {
+        font-size: 12.5px;
+        font-weight: 600;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .preview-desc {
+        font-size: 11.5px;
+        color: var(--muted);
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+    }
+
+    .preview-url {
+        font-size: 11px;
+        color: #4f9cff;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
     }
 
     .reaction-picker {
@@ -2417,13 +4603,6 @@
         color: var(--accent);
     }
 
-    .msg-body {
-        font-size: 13.5px;
-        line-height: 1.4;
-        white-space: pre-wrap;
-        overflow-wrap: anywhere;
-    }
-
     .msg-meta {
         align-self: flex-end;
         display: flex;
@@ -2431,9 +4610,15 @@
         gap: 4px;
     }
 
+    .msg-timer,
+    .msg-edited,
     .msg-time {
         font-size: 10px;
         color: var(--muted2);
+    }
+
+    .msg-edited {
+        font-style: italic;
     }
 
     .msg-receipt {
@@ -2447,12 +4632,115 @@
         color: #4f9cff;
     }
 
+    .drop-overlay {
+        position: absolute;
+        inset: 0;
+        background: rgba(58, 118, 240, 0.16);
+        backdrop-filter: blur(2px);
+        display: grid;
+        place-items: center;
+        pointer-events: none;
+        z-index: 25;
+    }
+
+    .drop-card {
+        padding: 20px 28px;
+        border-radius: 14px;
+        border: 2px dashed #3a76f0;
+        background: var(--panel);
+        font-weight: 600;
+        font-size: 14px;
+    }
+
+    .typing-bar {
+        padding: 4px 14px;
+        font-size: 11.5px;
+        color: #4f9cff;
+        font-style: italic;
+        background: var(--bg);
+    }
+
+    .mention-popover {
+        position: absolute;
+        left: 14px;
+        bottom: calc(100% + 4px);
+        min-width: 190px;
+        max-height: 180px;
+        overflow-y: auto;
+        padding: 4px;
+        border-radius: 10px;
+        background: var(--panel);
+        border: 1px solid var(--border2);
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        z-index: 20;
+    }
+
+    .mention-opt {
+        text-align: left;
+        padding: 6px 10px;
+        border: none;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--text);
+        font: inherit;
+        font-size: 13px;
+        cursor: pointer;
+    }
+
+    .mention-opt:hover,
+    .mention-opt.active {
+        background: color-mix(in srgb, #3a76f0 22%, var(--hover));
+    }
+
+    .context-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 6px 14px;
+        border-top: 1px solid var(--border);
+        background: var(--card);
+        border-left: 3px solid #3a76f0;
+    }
+
+    .context-bar.editing {
+        border-left-color: #f0a83a;
+    }
+
+    .context-copy {
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+    }
+
+    .context-label {
+        font-size: 11px;
+        font-weight: 700;
+        color: #4f9cff;
+    }
+
+    .context-bar.editing .context-label {
+        color: #f0a83a;
+    }
+
+    .context-snippet {
+        font-size: 12px;
+        color: var(--muted);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
     .pending-strip {
         padding: 7px 14px;
         border-top: 1px solid var(--border);
         background: var(--card);
         display: flex;
-        align-items: flex-start;
+        align-items: center;
         gap: 8px;
         font-size: 12px;
         max-height: 128px;
@@ -2504,7 +4792,7 @@
     .gif-toggle,
     .gif-tag {
         flex: none;
-        padding: 1px 5px;
+        padding: 2px 6px;
         border-radius: 4px;
         font-size: 10px;
         font-weight: 700;
@@ -2544,6 +4832,28 @@
         gap: 8px;
     }
 
+    .voice-recording-bar {
+        flex: 1;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 6px 10px;
+        border-radius: 8px;
+        background: rgba(226, 59, 59, 0.12);
+        border: 1px solid rgba(226, 59, 59, 0.35);
+    }
+
+    .rec-dot {
+        color: #ff5c5c;
+        font-size: 14px;
+    }
+
+    .rec-label {
+        flex: 1;
+        font-size: 13px;
+        font-weight: 600;
+    }
+
     .attach-btn {
         height: 38px;
         width: 38px;
@@ -2576,17 +4886,28 @@
         position: fixed;
         inset: 0;
         z-index: 2000;
-        background: rgba(0, 0, 0, 0.82);
-        display: grid;
-        place-items: center;
+        background: rgba(0, 0, 0, 0.85);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
         padding: 24px;
         cursor: zoom-out;
+    }
+
+    .lightbox-hint {
+        color: #f0f4ff;
+        font-size: 12.5px;
+        padding: 4px 12px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.12);
     }
 
     .lightbox img,
     .lightbox video {
         max-width: 92vw;
-        max-height: 92vh;
+        max-height: 86vh;
         border-radius: 10px;
         box-shadow: 0 12px 40px rgba(0, 0, 0, 0.6);
     }

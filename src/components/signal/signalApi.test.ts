@@ -4,29 +4,45 @@ import { listen } from "@tauri-apps/api/event";
 import {
     SIGNAL_RECIPE_ID,
     onSignalLinkingUri,
+    onSignalMessageDeleted,
+    onSignalMessageEdited,
     onSignalMessageReceived,
     onSignalReactionUpdated,
     onSignalReceiptUpdated,
     onSignalStatusChanged,
     onSignalSyncProgress,
     onSignalThreadsUpdated,
+    onSignalTypingUpdated,
+    signalCreateGroup,
+    signalDeleteMessage,
+    signalEditMessage,
+    signalForwardMessage,
     signalGetAttachment,
     signalGetAvatar,
     signalGetGifConfig,
+    signalGetGroupInfo,
     signalGetMessages,
+    signalGetSpecialMedia,
     signalGetStatus,
+    signalLeaveGroup,
     signalListThreads,
     signalMarkRead,
+    signalMarkViewOnceViewed,
     signalSearchGifs,
+    signalSearchMessages,
     signalSendAttachment,
     signalSendGif,
     signalSendMessage,
     signalSendReaction,
+    signalSendTyping,
+    signalSetExpireTimer,
     signalSetGifConfig,
     signalSetUnread,
     signalStartLinking,
     signalSyncContacts,
     signalUnlink,
+    signalUpdateGroup,
+    signalUpdateThreadState,
 } from "./signalApi";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -61,15 +77,21 @@ describe("signalApi", () => {
             beforeTimestamp: 1700000000000,
         });
 
-        await signalSendMessage("group:deadbeef", "Hello Signal");
+        await signalSendMessage("group:deadbeef", "Hello Signal", {
+            quote: { id: 100, authorId: "abc", text: "Original" },
+            bodyRanges: [{ start: 0, length: 1, mentionId: "abc" }],
+        });
         expect(invoke).toHaveBeenCalledWith("signal_send_message", {
             threadId: "group:deadbeef",
             body: "Hello Signal",
+            quote: { id: 100, authorId: "abc", text: "Original" },
+            bodyRanges: [{ start: 0, length: 1, style: null, mentionId: "abc" }],
         });
 
         await signalSendAttachment({
             threadId: "contact:abc",
-            body: "Photos & GIF",
+            body: "Photos & Voice",
+            isViewOnce: false,
             attachments: [
                 { filePath: "/tmp/a.png", fileName: "a.png" },
                 {
@@ -78,12 +100,21 @@ describe("signalApi", () => {
                     contentType: "video/mp4",
                     isGif: true,
                 },
+                {
+                    fileName: "voice.ogg",
+                    contentType: "audio/ogg",
+                    dataBase64: "T2dn",
+                    isVoiceNote: true,
+                },
             ],
         });
         expect(invoke).toHaveBeenCalledWith("signal_send_attachment", {
             payload: {
                 threadId: "contact:abc",
-                body: "Photos & GIF",
+                body: "Photos & Voice",
+                quote: null,
+                bodyRanges: [],
+                isViewOnce: false,
                 attachments: [
                     {
                         filePath: "/tmp/a.png",
@@ -91,6 +122,7 @@ describe("signalApi", () => {
                         contentType: null,
                         dataBase64: null,
                         isGif: false,
+                        isVoiceNote: false,
                     },
                     {
                         filePath: "/tmp/loop.mp4",
@@ -98,6 +130,15 @@ describe("signalApi", () => {
                         contentType: "video/mp4",
                         dataBase64: null,
                         isGif: true,
+                        isVoiceNote: false,
+                    },
+                    {
+                        filePath: null,
+                        fileName: "voice.ogg",
+                        contentType: "audio/ogg",
+                        dataBase64: "T2dn",
+                        isGif: false,
+                        isVoiceNote: true,
                     },
                 ],
             },
@@ -117,6 +158,106 @@ describe("signalApi", () => {
                 emoji: "👍",
                 remove: false,
             },
+        });
+
+        await signalDeleteMessage("contact:abc", 1700000000000, true);
+        expect(invoke).toHaveBeenCalledWith("signal_delete_message", {
+            threadId: "contact:abc",
+            timestamp: 1700000000000,
+            forEveryone: true,
+        });
+
+        await signalEditMessage("contact:abc", 1700000000000, "Fixed");
+        expect(invoke).toHaveBeenCalledWith("signal_edit_message", {
+            threadId: "contact:abc",
+            targetTimestamp: 1700000000000,
+            body: "Fixed",
+            bodyRanges: null,
+        });
+
+        await signalSendTyping("contact:abc", true);
+        expect(invoke).toHaveBeenCalledWith("signal_send_typing", {
+            threadId: "contact:abc",
+            started: true,
+        });
+
+        await signalSearchMessages("meeting", "contact:abc", 20);
+        expect(invoke).toHaveBeenCalledWith("signal_search_messages", {
+            query: "meeting",
+            threadId: "contact:abc",
+            limit: 20,
+        });
+
+        await signalUpdateThreadState({
+            threadId: "contact:abc",
+            pinned: true,
+            muted: true,
+        });
+        expect(invoke).toHaveBeenCalledWith("signal_update_thread_state", {
+            payload: {
+                threadId: "contact:abc",
+                pinned: true,
+                archived: null,
+                muted: true,
+                blocked: null,
+            },
+        });
+
+        await signalSetExpireTimer("contact:abc", 3600);
+        expect(invoke).toHaveBeenCalledWith("signal_set_expire_timer", {
+            threadId: "contact:abc",
+            seconds: 3600,
+        });
+
+        await signalMarkViewOnceViewed("contact:abc", 1700000000001);
+        expect(invoke).toHaveBeenCalledWith("signal_mark_view_once_viewed", {
+            threadId: "contact:abc",
+            timestamp: 1700000000001,
+        });
+
+        await signalGetSpecialMedia("contact:abc", 1700000000002, "sticker");
+        expect(invoke).toHaveBeenCalledWith("signal_get_special_media", {
+            threadId: "contact:abc",
+            timestamp: 1700000000002,
+            kind: "sticker",
+        });
+
+        await signalForwardMessage("contact:abc", 1700000000003, "group:deadbeef");
+        expect(invoke).toHaveBeenCalledWith("signal_forward_message", {
+            fromThreadId: "contact:abc",
+            timestamp: 1700000000003,
+            toThreadId: "group:deadbeef",
+        });
+
+        await signalGetGroupInfo("group:deadbeef");
+        expect(invoke).toHaveBeenCalledWith("signal_get_group_info", {
+            threadId: "group:deadbeef",
+        });
+
+        await signalCreateGroup("Team", ["contact:abc"]);
+        expect(invoke).toHaveBeenCalledWith("signal_create_group", {
+            title: "Team",
+            memberIds: ["contact:abc"],
+        });
+
+        await signalUpdateGroup({
+            threadId: "group:deadbeef",
+            title: "Renamed",
+            addMemberIds: ["contact:def"],
+        });
+        expect(invoke).toHaveBeenCalledWith("signal_update_group", {
+            payload: {
+                threadId: "group:deadbeef",
+                title: "Renamed",
+                description: null,
+                addMemberIds: ["contact:def"],
+                removeMemberIds: [],
+            },
+        });
+
+        await signalLeaveGroup("group:deadbeef");
+        expect(invoke).toHaveBeenCalledWith("signal_leave_group", {
+            threadId: "group:deadbeef",
         });
 
         await signalGetAvatar("contact:abc");
@@ -183,6 +324,9 @@ describe("signalApi", () => {
         const onUri = vi.fn();
         const onStatus = vi.fn();
         const onMsg = vi.fn();
+        const onDeleted = vi.fn();
+        const onEdited = vi.fn();
+        const onTyping = vi.fn();
         const onThreads = vi.fn();
         const onReceipt = vi.fn();
         const onReaction = vi.fn();
@@ -191,6 +335,9 @@ describe("signalApi", () => {
         await onSignalLinkingUri(onUri);
         await onSignalStatusChanged(onStatus);
         await onSignalMessageReceived(onMsg);
+        await onSignalMessageDeleted(onDeleted);
+        await onSignalMessageEdited(onEdited);
+        await onSignalTypingUpdated(onTyping);
         await onSignalThreadsUpdated(onThreads);
         await onSignalReceiptUpdated(onReceipt);
         await onSignalReactionUpdated(onReaction);
@@ -207,6 +354,30 @@ describe("signalApi", () => {
                 thread_id: "contact:abc",
                 target_timestamp: 1,
                 reactions: [{ emoji: "👍", count: 1, reacted_by_me: true, senders: ["You"] }],
+            },
+        });
+        listeners.get("signal_message_deleted")?.({
+            payload: {
+                thread_id: "contact:abc",
+                timestamp: 1,
+                deleted_by_me: false,
+                hard_delete: false,
+            },
+        });
+        listeners.get("signal_message_edited")?.({
+            payload: {
+                thread_id: "contact:abc",
+                target_timestamp: 1,
+                body: "Updated",
+                body_ranges: [],
+            },
+        });
+        listeners.get("signal_typing_updated")?.({
+            payload: {
+                thread_id: "contact:abc",
+                sender_id: "abc",
+                sender_name: "Alice",
+                started: true,
             },
         });
         listeners.get("signal_sync_progress")?.({
@@ -226,6 +397,17 @@ describe("signalApi", () => {
                     delivery_status: "received",
                     attachments: [],
                     reactions: [],
+                    is_edited: false,
+                    is_deleted: false,
+                    deleted_by_me: false,
+                    quote: null,
+                    body_ranges: [],
+                    previews: [],
+                    sticker: null,
+                    is_view_once: false,
+                    is_view_once_viewed: false,
+                    expires_in_seconds: 0,
+                    expires_at: null,
                 },
             },
         });
@@ -242,6 +424,24 @@ describe("signalApi", () => {
             thread_id: "contact:abc",
             target_timestamp: 1,
             reactions: [{ emoji: "👍", count: 1, reacted_by_me: true, senders: ["You"] }],
+        });
+        expect(onDeleted).toHaveBeenCalledWith({
+            thread_id: "contact:abc",
+            timestamp: 1,
+            deleted_by_me: false,
+            hard_delete: false,
+        });
+        expect(onEdited).toHaveBeenCalledWith({
+            thread_id: "contact:abc",
+            target_timestamp: 1,
+            body: "Updated",
+            body_ranges: [],
+        });
+        expect(onTyping).toHaveBeenCalledWith({
+            thread_id: "contact:abc",
+            sender_id: "abc",
+            sender_name: "Alice",
+            started: true,
         });
         expect(onProgress).toHaveBeenCalledWith({
             stage: "importing_history",

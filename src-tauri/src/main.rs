@@ -3001,7 +3001,20 @@ fn main() {
             signal::signal_get_gif_config,
             signal::signal_set_gif_config,
             signal::signal_search_gifs,
-            signal::signal_send_gif
+            signal::signal_send_gif,
+            signal::signal_delete_message,
+            signal::signal_edit_message,
+            signal::signal_send_typing,
+            signal::signal_search_messages,
+            signal::signal_update_thread_state,
+            signal::signal_set_expire_timer,
+            signal::signal_mark_view_once_viewed,
+            signal::signal_get_special_media,
+            signal::signal_forward_message,
+            signal::signal_get_group_info,
+            signal::signal_create_group,
+            signal::signal_update_group,
+            signal::signal_leave_group
             ];
             handler(invoke)
         })

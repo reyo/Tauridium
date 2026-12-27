@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.3.0] - 2026-12-27
+
+### Added
+
+- Native Signal Messenger feature parity expansion (excluding voice/video calls):
+  - **Message deletion and deleted tombstones**: delete any message locally (**Delete for me**) or remotely (**Delete for everyone**), and render remote-deleted messages from phones or linked devices as visible `"This message was deleted"` / `"You deleted this message"` placeholders instead of silently vanishing.
+  - **Replies & quotes**: reply to any message with a composer preview bar, render clickable quote blocks inside bubbles, and jump smoothly to quoted messages across history pages.
+  - **Message editing**: edit outgoing messages inline (`✎`), receive/apply `EditMessage` updates in real time and across pagination, and display `(edited)` labels.
+  - **Rich text, clickable links, and `@mentions`**: open links safely via `openExternalUrl`, render Signal `BodyRange` styles (`bold`, `italic`, `strikethrough`, `monospace`, and click-to-reveal `spoiler`), and provide group `@` mention autocomplete emitting Signal `U+FFFC` + `BodyRange` mentions.
+  - **Voice messages & audio**: play received audio and voice notes inline with `<audio controls>` and record new voice messages directly in the composer (`🎤` via `MediaRecorder` with Signal's `VoiceMessage` flag).
+  - **Typing indicators**: display live `"X is typing…"` status in thread previews, chat headers, and above the composer, and send throttled outgoing typing indicators respecting the account's `typing_indicators` privacy setting.
+  - **Drag & drop + per-thread drafts**: drag and drop multiple files directly onto the chat pane, and preserve unsent drafts, mentions, and active reply targets per conversation.
+  - **Date separators & full-text search**: group messages under `Today`, `Yesterday`, and calendar date pills, and search across all Signal SQLite history globally or inside the open chat with jump-to-message highlighting.
+  - **Conversation management**: pin/unpin, archive/unarchive, per-chat mute (`🔕` suppressing notifications & global unread count), block/unblock (with a collapsible `Blocked` section), and forwarding messages to any chat.
+  - **Disappearing messages**: configure per-chat and group disappearing message timers (`Off`, `30s`–`4w`), sync timer updates, show `⏱` indicators, and automatically purge expired messages locally.
+  - **Stickers, link previews & View-Once media**: render received stickers inline, show clickable link preview cards with lazy thumbnails, open incoming View-Once photos/videos once before permanently dismissing them, and toggle `① Once` when sending a single photo or video.
+  - **Group management (GroupsV2)**: create new Signal groups, inspect group info and members, rename groups, edit descriptions, add/remove members, adjust group disappearing timers, and leave groups.
+
 ## [1.2.5] - 2026-12-27
 
 ### Added

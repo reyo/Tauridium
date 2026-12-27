@@ -1,4 +1,4 @@
-use super::types::encode_thread_id;
+use super::types::{encode_thread_id, SignalBodyRange};
 use crate::{read_persistent, write_atomic};
 use presage::libsignal_service::configuration::ServiceCredentials;
 use presage::libsignal_service::master_key::StorageServiceKey;
@@ -24,8 +24,16 @@ const META_FILENAME: &str = "meta.json";
 const MAX_PROFILES_PER_SYNC: usize = 40;
 const SIGNAL_UA: &str = concat!("Tauridium/", env!("CARGO_PKG_VERSION"));
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct StoredMessageEdit {
+    pub edit_timestamp: u64,
+    pub body: String,
+    pub body_ranges: Vec<SignalBodyRange>,
+}
+
 /// Minimal local metadata that `presage-store-sqlite` does not store directly
-/// (pins, archive/hidden flags, unread counts, and receipt watermarks).
+/// (pins, archive/hidden/mute flags, unread counts, receipt watermarks, edits, deletes, expirations).
 /// Blocked threads and profiles live in `presage`'s own SQLite tables.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -33,12 +41,17 @@ pub(crate) struct SignalMeta {
     pub pinned_order: HashMap<String, u32>,
     pub archived: HashSet<String>,
     pub hidden: HashSet<String>,
+    pub muted: HashSet<String>,
     pub marked_unread: HashSet<String>,
     pub unread_counts: HashMap<String, usize>,
     pub read_watermarks: HashMap<String, u64>,
     pub outgoing_delivered: HashMap<String, u64>,
     pub outgoing_read: HashMap<String, u64>,
     pub reactions: HashMap<String, HashMap<u64, HashMap<String, String>>>,
+    pub deleted_by_me: HashMap<String, HashSet<u64>>,
+    pub edits: HashMap<String, HashMap<u64, StoredMessageEdit>>,
+    pub viewed_once: HashMap<String, HashSet<u64>>,
+    pub expirations: HashMap<String, HashMap<u64, u64>>,
     pub gif_provider: Option<String>,
     pub gif_klipy_api_key: Option<String>,
     pub gif_giphy_api_key: Option<String>,
@@ -67,7 +80,11 @@ impl SignalMeta {
         let mut total = 0usize;
         let mut seen = HashSet::new();
         for (thread_id, count) in &self.unread_counts {
-            if *count > 0 && !self.archived.contains(thread_id) && !blocked.contains(thread_id) {
+            if *count > 0
+                && !self.archived.contains(thread_id)
+                && !self.muted.contains(thread_id)
+                && !blocked.contains(thread_id)
+            {
                 total = total.saturating_add(*count);
                 seen.insert(thread_id.as_str());
             }
@@ -75,6 +92,7 @@ impl SignalMeta {
         for thread_id in &self.marked_unread {
             if !seen.contains(thread_id.as_str())
                 && !self.archived.contains(thread_id)
+                && !self.muted.contains(thread_id)
                 && !blocked.contains(thread_id)
             {
                 total = total.saturating_add(1);
@@ -145,6 +163,105 @@ impl SignalMeta {
         by_author.insert(author_id.to_owned(), trimmed.to_owned());
         true
     }
+
+    pub(crate) fn apply_edit(
+        &mut self,
+        thread_id: &str,
+        target_timestamp: u64,
+        edit: StoredMessageEdit,
+    ) -> bool {
+        let by_msg = self.edits.entry(thread_id.to_owned()).or_default();
+        if let Some(existing) = by_msg.get(&target_timestamp) {
+            if existing.edit_timestamp >= edit.edit_timestamp {
+                return false;
+            }
+        }
+        by_msg.insert(target_timestamp, edit);
+        true
+    }
+
+    pub(crate) fn mark_deleted_by_me(&mut self, thread_id: &str, timestamp: u64) -> bool {
+        self.clear_message_overlays(thread_id, timestamp);
+        self.deleted_by_me
+            .entry(thread_id.to_owned())
+            .or_default()
+            .insert(timestamp)
+    }
+
+    pub(crate) fn mark_viewed_once(&mut self, thread_id: &str, timestamp: u64) -> bool {
+        self.viewed_once
+            .entry(thread_id.to_owned())
+            .or_default()
+            .insert(timestamp)
+    }
+
+    pub(crate) fn schedule_expiration(
+        &mut self,
+        thread_id: &str,
+        timestamp: u64,
+        expires_at_ms: u64,
+    ) -> bool {
+        let by_msg = self.expirations.entry(thread_id.to_owned()).or_default();
+        if by_msg.contains_key(&timestamp) {
+            return false;
+        }
+        by_msg.insert(timestamp, expires_at_ms);
+        true
+    }
+
+    pub(crate) fn clear_message_overlays(&mut self, thread_id: &str, timestamp: u64) {
+        if let Some(by_msg) = self.reactions.get_mut(thread_id) {
+            by_msg.remove(&timestamp);
+            if by_msg.is_empty() {
+                self.reactions.remove(thread_id);
+            }
+        }
+        if let Some(by_msg) = self.edits.get_mut(thread_id) {
+            by_msg.remove(&timestamp);
+            if by_msg.is_empty() {
+                self.edits.remove(thread_id);
+            }
+        }
+        if let Some(by_msg) = self.expirations.get_mut(thread_id) {
+            by_msg.remove(&timestamp);
+            if by_msg.is_empty() {
+                self.expirations.remove(thread_id);
+            }
+        }
+    }
+
+    pub(crate) fn purge_message_records(&mut self, thread_id: &str, timestamp: u64) {
+        self.clear_message_overlays(thread_id, timestamp);
+        if let Some(set) = self.deleted_by_me.get_mut(thread_id) {
+            set.remove(&timestamp);
+            if set.is_empty() {
+                self.deleted_by_me.remove(thread_id);
+            }
+        }
+        if let Some(set) = self.viewed_once.get_mut(thread_id) {
+            set.remove(&timestamp);
+            if set.is_empty() {
+                self.viewed_once.remove(thread_id);
+            }
+        }
+    }
+
+    pub(crate) fn set_pinned(&mut self, thread_id: &str, pinned: bool) {
+        if pinned {
+            if !self.pinned_order.contains_key(thread_id) {
+                let next_order = self
+                    .pinned_order
+                    .values()
+                    .copied()
+                    .max()
+                    .map(|m| m.saturating_add(1))
+                    .unwrap_or(0);
+                self.pinned_order.insert(thread_id.to_owned(), next_order);
+            }
+        } else {
+            self.pinned_order.remove(thread_id);
+        }
+    }
 }
 
 fn extract_registration_password(
@@ -156,11 +273,9 @@ fn extract_registration_password(
         .map(str::to_owned)
 }
 
-/// Builds a `libsignal_service::PushService` configured with Signal's pinned Root CAs
-/// and this device's registration credentials.
-pub(crate) fn build_push_service(
+pub(crate) fn build_service_credentials(
     manager: &SignalManager<SqliteStore, Registered>,
-) -> Result<PushService, String> {
+) -> Result<ServiceCredentials, String> {
     let reg = manager.registration_data();
     let password = extract_registration_password(manager)
         .ok_or_else(|| "Signal registration credentials are unavailable".to_string())?;
@@ -171,15 +286,23 @@ pub(crate) fn build_push_service(
         .device_id
         .and_then(|id| id.try_into().ok())
         .unwrap_or(*DEFAULT_DEVICE_ID);
-    let credentials = ServiceCredentials {
+    Ok(ServiceCredentials {
         aci: Some(reg.service_ids.aci),
         pni: Some(reg.service_ids.pni),
         phonenumber: e164,
         password: Some(password),
         device_id: Some(device_id),
-    };
+    })
+}
+
+/// Builds a `libsignal_service::PushService` configured with Signal's pinned Root CAs
+/// and this device's registration credentials.
+pub(crate) fn build_push_service(
+    manager: &SignalManager<SqliteStore, Registered>,
+) -> Result<PushService, String> {
+    let credentials = build_service_credentials(manager)?;
     Ok(PushService::new(
-        reg.signal_servers,
+        manager.registration_data().signal_servers,
         Some(credentials),
         SIGNAL_UA,
     ))

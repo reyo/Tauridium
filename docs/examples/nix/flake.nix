@@ -6,7 +6,7 @@
       url = "github:nix-community/home-manager";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    tauridium.url = "github:Akkitto/Tauridium/v1.2.5";
+    tauridium.url = "github:Akkitto/Tauridium/v1.3.0";
   };
   outputs =
     {

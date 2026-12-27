@@ -646,6 +646,88 @@ fn import_backup_reactions(
     }
 }
 
+fn parse_backup_body_ranges(
+    text_obj: &Value,
+    recipients: &HashMap<u64, BackupRecipient>,
+) -> Vec<presage::libsignal_service::proto::BodyRange> {
+    use presage::libsignal_service::proto::body_range::{AssociatedValue, Style};
+    use presage::libsignal_service::proto::BodyRange;
+
+    let Some(ranges) = text_obj.get("bodyRanges").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for range in ranges {
+        let start = json_u32(range.get("start")).unwrap_or(0);
+        let length = json_u32(range.get("length")).unwrap_or(0);
+        if length == 0 {
+            continue;
+        }
+        let associated_value = if let Some(aci_bytes) = json_bytes(range.get("mentionAci")) {
+            if aci_bytes.len() == 16 {
+                Some(AssociatedValue::MentionAciBinary(aci_bytes))
+            } else {
+                None
+            }
+        } else if let Some(mention_id) = json_u64(range.get("mentionRecipientId")) {
+            recipients.get(&mention_id).and_then(|r| match r {
+                BackupRecipient::SelfNote(id) | BackupRecipient::Contact { service_id: id } => {
+                    Some(AssociatedValue::MentionAci(id.service_id_string()))
+                }
+                BackupRecipient::Group { .. } => None,
+            })
+        } else if let Some(style_val) = range.get("style") {
+            let style = match style_val.as_str().map(str::to_ascii_uppercase).as_deref() {
+                Some("BOLD") => Some(Style::Bold as i32),
+                Some("ITALIC") => Some(Style::Italic as i32),
+                Some("SPOILER") => Some(Style::Spoiler as i32),
+                Some("STRIKETHROUGH") => Some(Style::Strikethrough as i32),
+                Some("MONOSPACE") => Some(Style::Monospace as i32),
+                _ => json_u32(Some(style_val)).and_then(|n| (n > 0 && n <= 5).then_some(n as i32)),
+            };
+            style.map(AssociatedValue::Style)
+        } else {
+            None
+        };
+        if let Some(val) = associated_value {
+            out.push(BodyRange {
+                start: Some(start),
+                length: Some(length),
+                associated_value: Some(val),
+            });
+        }
+    }
+    out
+}
+
+fn parse_backup_quote(
+    std_msg: &Value,
+    recipients: &HashMap<u64, BackupRecipient>,
+) -> Option<presage::libsignal_service::proto::data_message::Quote> {
+    use presage::libsignal_service::proto::data_message::Quote;
+    let quote = std_msg.get("quote")?;
+    let id = json_u64(quote.get("targetSentTimestamp"))?;
+    let author_aci = json_u64(quote.get("authorId"))
+        .and_then(|aid| recipients.get(&aid))
+        .and_then(|r| match r {
+            BackupRecipient::SelfNote(id) | BackupRecipient::Contact { service_id: id } => {
+                Some(id.service_id_string())
+            }
+            BackupRecipient::Group { .. } => None,
+        });
+    let text = quote
+        .get("text")
+        .and_then(|t| t.get("body"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Some(Quote {
+        id: Some(id),
+        author_aci,
+        text,
+        ..Default::default()
+    })
+}
+
 async fn import_chat_item(
     store: &SqliteStore,
     own_service_id: ServiceId,
@@ -662,6 +744,44 @@ async fn import_chat_item(
     let Some(thread) = chats.get(&chat_id) else {
         return false;
     };
+    let thread_id = encode_thread_id(thread);
+    let ts_chrono =
+        chrono::DateTime::from_timestamp_millis(date_sent as i64).unwrap_or_else(chrono::Utc::now);
+
+    // Preserve remotely deleted messages as NullMessage tombstones.
+    if item.get("remoteDeletedMessage").is_some() {
+        let is_outgoing = item.get("outgoing").is_some();
+        if is_outgoing {
+            meta.mark_deleted_by_me(&thread_id, date_sent);
+        }
+        let destination = if is_outgoing {
+            match thread {
+                Thread::Contact(peer) => *peer,
+                Thread::Group(_) => own_service_id,
+            }
+        } else {
+            own_service_id
+        };
+        let tombstone = Content {
+            metadata: Metadata {
+                sender: Aci::from(Uuid::nil()).into(),
+                destination,
+                sender_device: *DEFAULT_DEVICE_ID,
+                server_guid: None,
+                client_timestamp: ts_chrono,
+                server_timestamp: ts_chrono,
+                needs_receipt: false,
+                unidentified_sender: false,
+                was_plaintext: false,
+                pni_verified: None,
+            },
+            body: ContentBody::NullMessage(
+                presage::libsignal_service::proto::NullMessage::default(),
+            ),
+        };
+        return store.save_message(thread, tombstone).await.is_ok();
+    }
+
     let Some(std_msg) = item.get("standardMessage") else {
         return false;
     };
@@ -673,7 +793,12 @@ async fn import_chat_item(
         .unwrap_or("")
         .trim()
         .to_string();
+    let body_ranges = std_msg
+        .get("text")
+        .map(|t| parse_backup_body_ranges(t, recipients))
+        .unwrap_or_default();
     let attachments = parse_backup_attachments(std_msg);
+    let quote = parse_backup_quote(std_msg, recipients);
 
     let final_body = if !body_text.is_empty() {
         Some(body_text)
@@ -693,10 +818,17 @@ async fn import_chat_item(
         })
         .unwrap_or(own_service_id);
 
-    let thread_id = encode_thread_id(thread);
     import_backup_reactions(std_msg, &thread_id, date_sent, recipients, meta);
-    let ts_chrono =
-        chrono::DateTime::from_timestamp_millis(date_sent as i64).unwrap_or_else(chrono::Utc::now);
+
+    let expire_timer = json_u32(item.get("expiresInMs")).map(|ms| ms / 1000);
+    if let (Some(start), Some(dur_ms)) = (
+        json_u64(item.get("expireStartDate")),
+        json_u64(item.get("expiresInMs")),
+    ) {
+        if dur_ms > 0 {
+            meta.schedule_expiration(&thread_id, date_sent, start.saturating_add(dur_ms));
+        }
+    }
 
     let group_v2 = match thread {
         Thread::Group(master_key) => Some(GroupContextV2 {
@@ -709,7 +841,10 @@ async fn import_chat_item(
 
     let data_message = DataMessage {
         body: final_body,
+        body_ranges,
         attachments,
+        quote,
+        expire_timer: expire_timer.filter(|s| *s > 0),
         timestamp: Some(date_sent),
         group_v2,
         ..Default::default()
