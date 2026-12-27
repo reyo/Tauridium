@@ -118,6 +118,31 @@ export interface SendReactionParams {
     remove?: boolean;
 }
 
+export type SignalGifProvider = "klipy" | "giphy";
+
+export interface SignalGifConfig {
+    provider: SignalGifProvider;
+    klipy_api_key: string;
+    giphy_api_key: string;
+}
+
+export interface SignalGifItem {
+    id: string;
+    title: string;
+    preview_url: string;
+    media_url: string;
+    content_type: string;
+    width: number | null;
+    height: number | null;
+    provider: SignalGifProvider | string;
+}
+
+export interface SetGifConfigParams {
+    provider: SignalGifProvider;
+    klipyApiKey?: string | null;
+    giphyApiKey?: string | null;
+}
+
 export function signalGetStatus(): Promise<SignalStatusResponse> {
     return invoke<SignalStatusResponse>("signal_get_status");
 }
@@ -204,6 +229,32 @@ export function signalSyncContacts(): Promise<void> {
 
 export function signalUnlink(): Promise<void> {
     return invoke<void>("signal_unlink");
+}
+
+export function signalGetGifConfig(): Promise<SignalGifConfig> {
+    return invoke<SignalGifConfig>("signal_get_gif_config");
+}
+
+export function signalSetGifConfig(params: SetGifConfigParams): Promise<SignalGifConfig> {
+    return invoke<SignalGifConfig>("signal_set_gif_config", {
+        payload: {
+            provider: params.provider,
+            klipyApiKey: params.klipyApiKey ?? null,
+            giphyApiKey: params.giphyApiKey ?? null,
+        },
+    });
+}
+
+export function signalSearchGifs(query: string, limit = 24): Promise<SignalGifItem[]> {
+    return invoke<SignalGifItem[]>("signal_search_gifs", { query, limit });
+}
+
+export function signalSendGif(
+    threadId: string,
+    mediaUrl: string,
+    title: string | null = null,
+): Promise<SignalMessage> {
+    return invoke<SignalMessage>("signal_send_gif", { threadId, mediaUrl, title });
 }
 
 export function onSignalLinkingUri(

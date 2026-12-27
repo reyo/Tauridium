@@ -12,13 +12,17 @@ import {
     onSignalThreadsUpdated,
     signalGetAttachment,
     signalGetAvatar,
+    signalGetGifConfig,
     signalGetMessages,
     signalGetStatus,
     signalListThreads,
     signalMarkRead,
+    signalSearchGifs,
     signalSendAttachment,
+    signalSendGif,
     signalSendMessage,
     signalSendReaction,
+    signalSetGifConfig,
     signalSetUnread,
     signalStartLinking,
     signalSyncContacts,
@@ -139,6 +143,34 @@ describe("signalApi", () => {
 
         await signalUnlink();
         expect(invoke).toHaveBeenCalledWith("signal_unlink");
+
+        await signalGetGifConfig();
+        expect(invoke).toHaveBeenCalledWith("signal_get_gif_config");
+
+        await signalSetGifConfig({
+            provider: "klipy",
+            klipyApiKey: "demo-key",
+        });
+        expect(invoke).toHaveBeenCalledWith("signal_set_gif_config", {
+            payload: {
+                provider: "klipy",
+                klipyApiKey: "demo-key",
+                giphyApiKey: null,
+            },
+        });
+
+        await signalSearchGifs("cat", 16);
+        expect(invoke).toHaveBeenCalledWith("signal_search_gifs", {
+            query: "cat",
+            limit: 16,
+        });
+
+        await signalSendGif("contact:abc", "https://static.klipy.com/cat.mp4", "Cat");
+        expect(invoke).toHaveBeenCalledWith("signal_send_gif", {
+            threadId: "contact:abc",
+            mediaUrl: "https://static.klipy.com/cat.mp4",
+            title: "Cat",
+        });
     });
 
     it("subscribes to Signal events and forwards payloads", async () => {

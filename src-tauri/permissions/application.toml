@@ -85,7 +85,11 @@ commands.allow = [
   "signal_mark_read",
   "signal_set_unread",
   "signal_sync_contacts",
-  "signal_unlink"
+  "signal_unlink",
+  "signal_get_gif_config",
+  "signal_set_gif_config",
+  "signal_search_gifs",
+  "signal_send_gif"
 ]
 
 [[permission]]

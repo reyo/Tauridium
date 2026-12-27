@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.2.5] - 2026-12-27
+
+### Added
+
+- Native Signal Messenger in-app GIF picker powered by public GIF APIs (KLIPY and GIPHY):
+  - Search and browse Trending GIFs directly from the composer `GIF` button in a floating animated grid, with 1-click sending as Signal video-GIF (`video/mp4`) or `image/gif` carrying `AttachmentPointer::Flags::GIF`.
+  - Support both **KLIPY** (Tenor-compatible `/v2/featured` and `/v2/search`) and **GIPHY** (`/v1/gifs/trending` and `/v1/gifs/search`) with one-time local API key setup inside the picker (`meta.json`), required provider attribution, strict Rust-side HTTPS CDN host allowlisting (`*.klipy.com`, `*.giphy.com`) with size/redirect limits, and a quick `Upload local file…` fallback.
+
 ## [1.2.4] - 2026-12-26
 
 ### Added

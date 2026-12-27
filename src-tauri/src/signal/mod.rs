@@ -1,5 +1,6 @@
 //! Native Signal Messenger client backed by `presage` and `presage-store-sqlite`.
 
+mod gif;
 mod history;
 mod meta;
 pub(crate) mod types;
@@ -8,6 +9,10 @@ use crate::services::badges::notify_service_message;
 use crate::AppState;
 use base64::Engine;
 use futures::{future, pin_mut, AsyncReadExt, StreamExt};
+use gif::{
+    download_gif_media, normalize_gif_provider, search_gifs, SignalGifConfig, SignalGifItem,
+    DEFAULT_GIF_PROVIDER,
+};
 use meta::{
     build_push_service, load_blocked_thread_ids, refresh_missing_profile_names,
     stored_profile_name, sync_storage_metadata, SignalMeta,
@@ -91,6 +96,8 @@ pub(crate) struct AttachmentInput {
     data_base64: Option<String>,
     #[serde(default)]
     is_gif: bool,
+    #[serde(skip)]
+    raw_bytes: Option<Vec<u8>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -111,6 +118,14 @@ pub(crate) struct SendReactionArgs {
     emoji: String,
     #[serde(default)]
     remove: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SetGifConfigArgs {
+    provider: String,
+    klipy_api_key: Option<String>,
+    giphy_api_key: Option<String>,
 }
 
 enum WorkerCommand {
@@ -1655,7 +1670,13 @@ async fn handle_send_attachment(
     let mut prepared: Vec<(AttachmentSpec, Vec<u8>, bool)> =
         Vec::with_capacity(args.attachments.len());
     for item in args.attachments {
-        let (bytes, file_name, content_type) = if let Some(path_str) = item.file_path {
+        let (bytes, file_name, content_type) = if let Some(bytes) = item.raw_bytes {
+            let mime = item
+                .content_type
+                .filter(|c| !c.trim().is_empty())
+                .unwrap_or_else(|| detect_media_mime(&bytes).to_string());
+            (bytes, item.file_name, mime)
+        } else if let Some(path_str) = item.file_path {
             let path = PathBuf::from(&path_str);
             let bytes = tokio::task::spawn_blocking(move || std::fs::read(&path))
                 .await
@@ -2645,4 +2666,109 @@ pub(crate) async fn signal_unlink(
     state: State<'_, SignalState>,
 ) -> Result<(), String> {
     request_worker(app, &state, |reply| WorkerCommand::Unlink { reply }).await
+}
+
+fn gif_config_from_meta(meta: &SignalMeta) -> SignalGifConfig {
+    let provider = meta
+        .gif_provider
+        .as_deref()
+        .and_then(|raw| normalize_gif_provider(raw).ok())
+        .unwrap_or(DEFAULT_GIF_PROVIDER)
+        .to_owned();
+    SignalGifConfig {
+        provider,
+        klipy_api_key: meta.gif_klipy_api_key.clone().unwrap_or_default(),
+        giphy_api_key: meta.gif_giphy_api_key.clone().unwrap_or_default(),
+    }
+}
+
+#[tauri::command]
+pub(crate) fn signal_get_gif_config(state: State<'_, SignalState>) -> SignalGifConfig {
+    let guard = state.inner.lock().unwrap();
+    gif_config_from_meta(&guard.meta)
+}
+
+#[tauri::command]
+pub(crate) async fn signal_set_gif_config(
+    app: AppHandle,
+    state: State<'_, SignalState>,
+    payload: SetGifConfigArgs,
+) -> Result<SignalGifConfig, String> {
+    let provider = normalize_gif_provider(&payload.provider)?;
+    let dir = signal_dir(&app)?;
+    let (config, io_lock, inner) = {
+        let mut guard = state.inner.lock().unwrap();
+        guard.meta.gif_provider = Some(provider.to_owned());
+        if let Some(key) = payload.klipy_api_key {
+            let trimmed = key.trim().to_owned();
+            guard.meta.gif_klipy_api_key = (!trimmed.is_empty()).then_some(trimmed);
+        }
+        if let Some(key) = payload.giphy_api_key {
+            let trimmed = key.trim().to_owned();
+            guard.meta.gif_giphy_api_key = (!trimmed.is_empty()).then_some(trimmed);
+        }
+        (
+            gif_config_from_meta(&guard.meta),
+            Arc::clone(&guard.meta_io_lock),
+            Arc::clone(&state.inner),
+        )
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let _io = io_lock.lock().unwrap();
+        let snapshot = inner.lock().unwrap().meta.clone();
+        snapshot.save(&dir)
+    })
+    .await
+    .map_err(|error| format!("Unable to persist Signal GIF settings: {error}"))??;
+
+    Ok(config)
+}
+
+#[tauri::command]
+pub(crate) async fn signal_search_gifs(
+    state: State<'_, SignalState>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<SignalGifItem>, String> {
+    let (provider, api_key) = {
+        let guard = state.inner.lock().unwrap();
+        let config = gif_config_from_meta(&guard.meta);
+        let key = if config.provider == "giphy" {
+            config.giphy_api_key
+        } else {
+            config.klipy_api_key
+        };
+        (config.provider, key)
+    };
+    search_gifs(&provider, &api_key, &query, limit).await
+}
+
+#[tauri::command]
+pub(crate) async fn signal_send_gif(
+    app: AppHandle,
+    state: State<'_, SignalState>,
+    thread_id: String,
+    media_url: String,
+    title: Option<String>,
+) -> Result<SignalMessage, String> {
+    parse_thread_id(&thread_id)?;
+    let downloaded = download_gif_media(&media_url, title.as_deref()).await?;
+    let args = SendAttachmentArgs {
+        thread_id,
+        body: None,
+        attachments: vec![AttachmentInput {
+            file_path: None,
+            file_name: Some(downloaded.file_name),
+            content_type: Some(downloaded.content_type),
+            data_base64: None,
+            is_gif: true,
+            raw_bytes: Some(downloaded.bytes),
+        }],
+    };
+    request_worker(app, &state, |reply| WorkerCommand::SendAttachment {
+        args,
+        reply,
+    })
+    .await
 }

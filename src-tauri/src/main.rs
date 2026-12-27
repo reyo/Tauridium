@@ -2997,7 +2997,11 @@ fn main() {
             signal::signal_mark_read,
             signal::signal_set_unread,
             signal::signal_sync_contacts,
-            signal::signal_unlink
+            signal::signal_unlink,
+            signal::signal_get_gif_config,
+            signal::signal_set_gif_config,
+            signal::signal_search_gifs,
+            signal::signal_send_gif
             ];
             handler(invoke)
         })

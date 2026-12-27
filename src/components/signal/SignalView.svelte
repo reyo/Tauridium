@@ -2,6 +2,7 @@
     import { onDestroy, onMount, tick } from "svelte";
     import type { UnlistenFn } from "@tauri-apps/api/event";
     import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
+    import SignalGifPicker from "./SignalGifPicker.svelte";
     import {
         onSignalLinkingUri,
         onSignalMessageReceived,
@@ -17,6 +18,7 @@
         signalListThreads,
         signalMarkRead,
         signalSendAttachment,
+        signalSendGif,
         signalSendMessage,
         signalSendReaction,
         signalSetUnread,
@@ -25,6 +27,7 @@
         signalUnlink,
         type SignalAttachment,
         type SignalConnectionStatus,
+        type SignalGifItem,
         type SignalMessage,
         type SignalThreadSummary,
     } from "./signalApi";
@@ -98,6 +101,7 @@
     let pendingAttachments = $state<PendingAttachment[]>([]);
     let pendingSeq = 0;
     let sending = $state(false);
+    let gifPickerOpen = $state(false);
 
     let reactionPickerMsgId = $state<string | null>(null);
     let customReactionInput = $state("");
@@ -412,6 +416,7 @@
         selectedThreadId = threadId;
         reactionPickerMsgId = null;
         customReactionInput = "";
+        gifPickerOpen = false;
         mediaQueue.length = 0;
         attachmentQueued.clear();
         actionError = null;
@@ -780,6 +785,39 @@
         }
     }
 
+    async function handleSendGif(gif: SignalGifItem) {
+        const threadId = selectedThreadId;
+        if (!threadId || sending) return;
+        actionError = null;
+        sending = true;
+        try {
+            const sent = await signalSendGif(threadId, gif.media_url, gif.title);
+            gifPickerOpen = false;
+            if (selectedThreadId === threadId && !messages.some((m) => m.id === sent.id)) {
+                messages = [...messages, sent];
+                ensureMediaAttachments([sent]);
+                await scrollToBottom();
+            }
+            const preview = previewLabelForMessage(sent);
+            threads = sortThreads(
+                threads.map((t) =>
+                    t.thread_id === threadId
+                        ? {
+                              ...t,
+                              is_archived: false,
+                              marked_unread: false,
+                              unread_count: 0,
+                              last_message: preview,
+                              last_timestamp: sent.timestamp,
+                          }
+                        : t,
+                ),
+            );
+        } finally {
+            sending = false;
+        }
+    }
+
     function onComposerKeydown(event: KeyboardEvent) {
         if (event.key === "Enter" && !event.shiftKey) {
             event.preventDefault();
@@ -803,6 +841,7 @@
             clearPendingAttachments();
             revokeAllObjectUrls();
             draft = "";
+            gifPickerOpen = false;
             reactionPickerMsgId = null;
             customReactionInput = "";
             threads = [];
@@ -864,6 +903,7 @@
                         attachmentBusy = {};
                         clearPendingAttachments();
                         revokeAllObjectUrls();
+                        gifPickerOpen = false;
                         threads = [];
                         messages = [];
                         selectedThreadId = null;
@@ -1465,100 +1505,113 @@
                         {/if}
                     </div>
 
-                    {#if pendingAttachments.length > 0}
-                        <div class="pending-strip">
-                            <div class="pending-list">
-                                {#each pendingAttachments as att (att.id)}
-                                    <div class="pending-chip">
-                                        {#if att.previewUrl && att.isVideo}
-                                            <video
-                                                class="pending-thumb"
-                                                src={att.previewUrl}
-                                                autoplay
-                                                loop
-                                                muted
-                                                playsinline
-                                            ></video>
-                                        {:else if att.previewUrl}
-                                            <img class="pending-thumb" src={att.previewUrl} alt="" />
-                                        {:else}
-                                            <span class="pending-icon">{att.isGif || att.isVideo ? "🎞" : "📎"}</span>
-                                        {/if}
-                                        <span class="pending-name" title={att.fileName}>{att.fileName}</span>
-                                        {#if att.isVideo}
-                                            <button
-                                                class="gif-toggle"
-                                                class:active={att.isGif}
-                                                type="button"
-                                                title={att.isGif
-                                                    ? "Sending as looping GIF (click to send as normal video)"
-                                                    : "Click to send this video as a looping GIF"}
-                                                onclick={() => togglePendingGif(att.id)}
-                                            >
-                                                GIF
-                                            </button>
-                                        {:else if att.isGif}
-                                            <span class="gif-tag">GIF</span>
-                                        {/if}
-                                        <button
-                                            class="ghost-btn small pending-remove"
-                                            type="button"
-                                            title="Remove attachment"
-                                            onclick={() => removePendingAttachment(att.id)}
-                                        >
-                                            ✕
-                                        </button>
-                                    </div>
-                                {/each}
-                            </div>
-                            {#if pendingAttachments.length > 1}
-                                <button
-                                    class="ghost-btn small pending-clear"
-                                    type="button"
-                                    title="Clear all staged attachments"
-                                    onclick={clearPendingAttachments}
-                                >
-                                    Clear ({pendingAttachments.length})
-                                </button>
-                            {/if}
-                        </div>
-                    {/if}
+                    <div class="composer-wrap">
+                        {#if gifPickerOpen}
+                            <SignalGifPicker
+                                disabled={sending}
+                                onSelect={handleSendGif}
+                                onPickLocalFile={() => void handlePickAttachment(true)}
+                                onClose={() => (gifPickerOpen = false)}
+                            />
+                        {/if}
 
-                    <div class="composer">
-                        <button
-                            class="ghost-btn attach-btn"
-                            type="button"
-                            title="Attach files, photos, or videos (multi-select supported)"
-                            onclick={() => handlePickAttachment(false)}
-                            disabled={sending}
-                        >
-                            📎
-                        </button>
-                        <button
-                            class="ghost-btn gif-btn"
-                            type="button"
-                            title="Send GIF or video-GIF (.gif, .mp4, .webm)"
-                            onclick={() => handlePickAttachment(true)}
-                            disabled={sending}
-                        >
-                            GIF
-                        </button>
-                        <textarea
-                            rows="1"
-                            bind:value={draft}
-                            placeholder="Write a message or paste screenshots / GIFs…"
-                            onkeydown={onComposerKeydown}
-                            onpaste={handleComposerPaste}
-                            disabled={sending}
-                        ></textarea>
-                        <button
-                            class="primary-btn send-btn"
-                            type="button"
-                            onclick={handleSend}
-                            disabled={sending || (!draft.trim() && pendingAttachments.length === 0)}
-                        >
-                            {sending ? "Sending…" : "Send"}
-                        </button>
+                        {#if pendingAttachments.length > 0}
+                            <div class="pending-strip">
+                                <div class="pending-list">
+                                    {#each pendingAttachments as att (att.id)}
+                                        <div class="pending-chip">
+                                            {#if att.previewUrl && att.isVideo}
+                                                <video
+                                                    class="pending-thumb"
+                                                    src={att.previewUrl}
+                                                    autoplay
+                                                    loop
+                                                    muted
+                                                    playsinline
+                                                ></video>
+                                            {:else if att.previewUrl}
+                                                <img class="pending-thumb" src={att.previewUrl} alt="" />
+                                            {:else}
+                                                <span class="pending-icon">{att.isGif || att.isVideo ? "🎞" : "📎"}</span>
+                                            {/if}
+                                            <span class="pending-name" title={att.fileName}>{att.fileName}</span>
+                                            {#if att.isVideo}
+                                                <button
+                                                    class="gif-toggle"
+                                                    class:active={att.isGif}
+                                                    type="button"
+                                                    title={att.isGif
+                                                        ? "Sending as looping GIF (click to send as normal video)"
+                                                        : "Click to send this video as a looping GIF"}
+                                                    onclick={() => togglePendingGif(att.id)}
+                                                >
+                                                    GIF
+                                                </button>
+                                            {:else if att.isGif}
+                                                <span class="gif-tag">GIF</span>
+                                            {/if}
+                                            <button
+                                                class="ghost-btn small pending-remove"
+                                                type="button"
+                                                title="Remove attachment"
+                                                onclick={() => removePendingAttachment(att.id)}
+                                            >
+                                                ✕
+                                            </button>
+                                        </div>
+                                    {/each}
+                                </div>
+                                {#if pendingAttachments.length > 1}
+                                    <button
+                                        class="ghost-btn small pending-clear"
+                                        type="button"
+                                        title="Clear all staged attachments"
+                                        onclick={clearPendingAttachments}
+                                    >
+                                        Clear ({pendingAttachments.length})
+                                    </button>
+                                {/if}
+                            </div>
+                        {/if}
+
+                        <div class="composer">
+                            <button
+                                class="ghost-btn attach-btn"
+                                type="button"
+                                title="Attach files, photos, or videos (multi-select supported)"
+                                onclick={() => handlePickAttachment(false)}
+                                disabled={sending}
+                            >
+                                📎
+                            </button>
+                            <button
+                                class="ghost-btn gif-btn"
+                                class:active={gifPickerOpen}
+                                type="button"
+                                title="Browse and send GIFs (KLIPY / GIPHY)"
+                                aria-expanded={gifPickerOpen}
+                                onclick={() => (gifPickerOpen = !gifPickerOpen)}
+                                disabled={sending}
+                            >
+                                GIF
+                            </button>
+                            <textarea
+                                rows="1"
+                                bind:value={draft}
+                                placeholder="Write a message or paste screenshots / GIFs…"
+                                onkeydown={onComposerKeydown}
+                                onpaste={handleComposerPaste}
+                                disabled={sending}
+                            ></textarea>
+                            <button
+                                class="primary-btn send-btn"
+                                type="button"
+                                onclick={handleSend}
+                                disabled={sending || (!draft.trim() && pendingAttachments.length === 0)}
+                            >
+                                {sending ? "Sending…" : "Send"}
+                            </button>
+                        </div>
                     </div>
                 {/if}
             </main>
@@ -2474,6 +2527,11 @@
 
     .pending-remove,
     .pending-clear {
+        flex: none;
+    }
+
+    .composer-wrap {
+        position: relative;
         flex: none;
     }
 

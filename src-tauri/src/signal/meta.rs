@@ -39,6 +39,9 @@ pub(crate) struct SignalMeta {
     pub outgoing_delivered: HashMap<String, u64>,
     pub outgoing_read: HashMap<String, u64>,
     pub reactions: HashMap<String, HashMap<u64, HashMap<String, String>>>,
+    pub gif_provider: Option<String>,
+    pub gif_klipy_api_key: Option<String>,
+    pub gif_giphy_api_key: Option<String>,
 }
 
 impl SignalMeta {
