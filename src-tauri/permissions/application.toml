@@ -102,7 +102,11 @@ commands.allow = [
   "signal_get_group_info",
   "signal_create_group",
   "signal_update_group",
-  "signal_leave_group"
+  "signal_leave_group",
+  "signal_list_folders",
+  "signal_save_folder",
+  "signal_delete_folder",
+  "signal_reorder_folders"
 ]
 
 [[permission]]

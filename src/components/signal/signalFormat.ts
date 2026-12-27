@@ -1,4 +1,10 @@
-import type { SendBodyRangeInput, SignalBodyRange } from "./signalApi";
+import type {
+    SaveFolderParams,
+    SendBodyRangeInput,
+    SignalBodyRange,
+    SignalChatFolder,
+    SignalThreadSummary,
+} from "./signalApi";
 
 export interface TextSegment {
     text: string;
@@ -254,4 +260,98 @@ export function formatDuration(seconds: number): string {
     const mins = Math.floor(safe / 60);
     const secs = safe % 60;
     return `${mins}:${secs.toString().padStart(2, "0")}`;
+}
+
+export function isThreadInFolderMembership(
+    thread: SignalThreadSummary,
+    folder: SignalChatFolder,
+): boolean {
+    if (folder.is_all_chats) return true;
+    if (folder.excluded_thread_ids.includes(thread.thread_id)) {
+        return false;
+    }
+    if (folder.included_thread_ids.includes(thread.thread_id)) {
+        return true;
+    }
+    return thread.is_group
+        ? folder.include_all_group_chats
+        : folder.include_all_individual_chats;
+}
+
+export function threadMatchesFolder(
+    thread: SignalThreadSummary,
+    folder: SignalChatFolder,
+): boolean {
+    if (thread.is_blocked || thread.is_archived) return false;
+    if (folder.is_all_chats) return true;
+    if (folder.show_only_unread && thread.unread_count <= 0 && !thread.marked_unread) {
+        return false;
+    }
+    if (!folder.show_muted_chats && thread.is_muted) {
+        return false;
+    }
+    if (folder.excluded_thread_ids.includes(thread.thread_id)) {
+        return false;
+    }
+    if (folder.included_thread_ids.includes(thread.thread_id)) {
+        return true;
+    }
+    const isActiveChat =
+        thread.is_pinned ||
+        thread.last_timestamp !== null ||
+        thread.unread_count > 0 ||
+        thread.marked_unread;
+    if (!isActiveChat) return false;
+    return thread.is_group
+        ? folder.include_all_group_chats
+        : folder.include_all_individual_chats;
+}
+
+export function countFolderUnread(
+    threads: SignalThreadSummary[],
+    folder: SignalChatFolder,
+): number {
+    let count = 0;
+    for (const thread of threads) {
+        if (
+            (thread.unread_count > 0 || thread.marked_unread) &&
+            threadMatchesFolder(thread, folder)
+        ) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+export function toggleThreadInFolderParams(
+    folder: SignalChatFolder,
+    thread: SignalThreadSummary,
+): SaveFolderParams {
+    const tid = thread.thread_id;
+    const matchedByType = thread.is_group
+        ? folder.include_all_group_chats
+        : folder.include_all_individual_chats;
+    const currentlyIncluded = isThreadInFolderMembership(thread, folder);
+
+    let included = folder.included_thread_ids.filter((id) => id !== tid);
+    let excluded = folder.excluded_thread_ids.filter((id) => id !== tid);
+
+    if (currentlyIncluded) {
+        if (matchedByType) {
+            excluded = [...excluded, tid];
+        }
+    } else if (!matchedByType) {
+        included = [...included, tid];
+    }
+
+    return {
+        id: folder.id,
+        name: folder.name,
+        showOnlyUnread: folder.show_only_unread,
+        showMutedChats: folder.show_muted_chats,
+        includeAllIndividualChats: folder.include_all_individual_chats,
+        includeAllGroupChats: folder.include_all_group_chats,
+        includedThreadIds: included,
+        excludedThreadIds: excluded,
+    };
 }

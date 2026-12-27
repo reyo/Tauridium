@@ -3014,7 +3014,11 @@ fn main() {
             signal::signal_get_group_info,
             signal::signal_create_group,
             signal::signal_update_group,
-            signal::signal_leave_group
+            signal::signal_leave_group,
+            signal::signal_list_folders,
+            signal::signal_save_folder,
+            signal::signal_delete_folder,
+            signal::signal_reorder_folders
             ];
             handler(invoke)
         })

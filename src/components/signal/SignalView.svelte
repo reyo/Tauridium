@@ -3,11 +3,13 @@
     import type { UnlistenFn } from "@tauri-apps/api/event";
     import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
     import { openExternalUrl } from "../../lib/api";
+    import SignalFolderModal from "./SignalFolderModal.svelte";
     import SignalForwardModal from "./SignalForwardModal.svelte";
     import SignalGifPicker from "./SignalGifPicker.svelte";
     import SignalGroupModal from "./SignalGroupModal.svelte";
     import SignalMessageBody from "./SignalMessageBody.svelte";
     import {
+        onSignalFoldersUpdated,
         onSignalLinkingUri,
         onSignalMessageDeleted,
         onSignalMessageEdited,
@@ -27,9 +29,11 @@
         signalGetMessages,
         signalGetSpecialMedia,
         signalGetStatus,
+        signalListFolders,
         signalListThreads,
         signalMarkRead,
         signalMarkViewOnceViewed,
+        signalSaveFolder,
         signalSearchMessages,
         signalSendAttachment,
         signalSendGif,
@@ -43,6 +47,7 @@
         signalUnlink,
         signalUpdateThreadState,
         type SignalAttachment,
+        type SignalChatFolder,
         type SignalConnectionStatus,
         type SignalGifItem,
         type SignalGroupInfo,
@@ -52,11 +57,15 @@
         type SignalThreadSummary,
     } from "./signalApi";
     import {
+        countFolderUnread,
         encodeMentionsForSend,
         formatDateSeparator,
         formatDuration,
         formatExpireTimer,
         isSameCalendarDay,
+        isThreadInFolderMembership,
+        threadMatchesFolder,
+        toggleThreadInFolderParams,
         type DraftMention,
     } from "./signalFormat";
 
@@ -141,6 +150,11 @@
     let unlinkingBusy = $state(false);
 
     let threads = $state<SignalThreadSummary[]>([]);
+    let folders = $state<SignalChatFolder[]>([]);
+    let activeFolderId = $state<string | null>(null);
+    let folderModalOpen = $state(false);
+    let folderModalInitialId = $state<string | "__new__" | null>(null);
+    let folderMenuBusy = $state(false);
     let threadsLoading = $state(false);
     let syncingContacts = $state(false);
     let filterQuery = $state("");
@@ -259,10 +273,30 @@
         });
     }
 
+    const customFolders = $derived(folders.filter((folder) => !folder.is_all_chats));
+
+    const activeFolder = $derived(
+        activeFolderId ? (customFolders.find((folder) => folder.id === activeFolderId) ?? null) : null,
+    );
+
+    const allChatsUnreadCount = $derived(
+        threads.filter(
+            (thread) =>
+                !thread.is_blocked &&
+                !thread.is_archived &&
+                (thread.unread_count > 0 || thread.marked_unread),
+        ).length,
+    );
+
+    const folderScopedThreads = $derived.by(() => {
+        if (!activeFolder) return threads;
+        return threads.filter((thread) => threadMatchesFolder(thread, activeFolder));
+    });
+
     const filteredThreads = $derived.by(() => {
         const q = filterQuery.trim().toLowerCase();
-        if (!q) return threads;
-        return threads.filter(
+        if (!q) return folderScopedThreads;
+        return folderScopedThreads.filter(
             (thread) =>
                 thread.title.toLowerCase().includes(q) ||
                 (thread.last_message?.toLowerCase().includes(q) ?? false),
@@ -281,27 +315,34 @@
                 !t.is_blocked &&
                 !t.is_pinned &&
                 !t.is_archived &&
-                (t.last_timestamp !== null || t.unread_count > 0 || t.marked_unread),
+                (activeFolder !== null ||
+                    t.last_timestamp !== null ||
+                    t.unread_count > 0 ||
+                    t.marked_unread),
         ),
     );
 
     const contactOnlyThreads = $derived(
-        filteredThreads.filter(
-            (t) =>
-                !t.is_blocked &&
-                !t.is_pinned &&
-                !t.is_archived &&
-                t.last_timestamp === null &&
-                t.unread_count === 0 &&
-                !t.marked_unread,
-        ),
+        activeFolder
+            ? []
+            : filteredThreads.filter(
+                  (t) =>
+                      !t.is_blocked &&
+                      !t.is_pinned &&
+                      !t.is_archived &&
+                      t.last_timestamp === null &&
+                      t.unread_count === 0 &&
+                      !t.marked_unread,
+              ),
     );
 
     const archivedThreads = $derived(
-        filteredThreads.filter((t) => !t.is_blocked && t.is_archived),
+        activeFolder ? [] : filteredThreads.filter((t) => !t.is_blocked && t.is_archived),
     );
 
-    const blockedThreads = $derived(filteredThreads.filter((t) => t.is_blocked));
+    const blockedThreads = $derived(
+        activeFolder ? [] : filteredThreads.filter((t) => t.is_blocked),
+    );
 
     const selectedThread = $derived(
         threads.find((thread) => thread.thread_id === selectedThreadId) ?? null,
@@ -661,13 +702,56 @@
         }
     }
 
+    function applyFoldersList(next: SignalChatFolder[]) {
+        folders = next;
+        if (
+            activeFolderId &&
+            !next.some((folder) => !folder.is_all_chats && folder.id === activeFolderId)
+        ) {
+            activeFolderId = null;
+        }
+    }
+
+    async function refreshFolders() {
+        try {
+            const loaded = await signalListFolders();
+            applyFoldersList(loaded);
+        } catch {
+            // Keep existing local folders if unavailable.
+        }
+    }
+
+    function openFolderModal(initialId: string | "__new__" | null = null) {
+        chatMenuOpen = false;
+        folderModalInitialId = initialId;
+        folderModalOpen = true;
+    }
+
+    async function toggleSelectedThreadFolder(folder: SignalChatFolder) {
+        if (!selectedThread || folderMenuBusy) return;
+        folderMenuBusy = true;
+        chatMenuOpen = false;
+        actionError = null;
+        try {
+            const updated = await signalSaveFolder(
+                toggleThreadInFolderParams(folder, selectedThread),
+            );
+            applyFoldersList(updated);
+            flashHeaderSaved();
+        } catch (err) {
+            actionError = `${err}`;
+        } finally {
+            folderMenuBusy = false;
+        }
+    }
+
     async function handleSyncContacts() {
         if (syncingContacts) return;
         syncingContacts = true;
         actionError = null;
         try {
             await signalSyncContacts();
-            await refreshThreads();
+            await Promise.all([refreshThreads(), refreshFolders()]);
         } catch (err) {
             actionError = `${err}`;
         } finally {
@@ -1780,6 +1864,9 @@
             deleteMenuMsgId = null;
             customReactionInput = "";
             threads = [];
+            folders = [];
+            activeFolderId = null;
+            folderModalOpen = false;
             messages = [];
             avatars = {};
             attachmentPreviews = {};
@@ -1832,6 +1919,7 @@
                         linkingUri = null;
                         linkingQrSvg = null;
                         void refreshThreads();
+                        void refreshFolders();
                     } else if (payload.status === "unlinked") {
                         stopVoiceRecording(true);
                         stopOutgoingTyping();
@@ -1844,6 +1932,9 @@
                         revokeAllObjectUrls();
                         gifPickerOpen = false;
                         threads = [];
+                        folders = [];
+                        activeFolderId = null;
+                        folderModalOpen = false;
                         messages = [];
                         selectedThreadId = null;
                     }
@@ -1855,12 +1946,18 @@
                 }),
             );
             unlisteners.push(
+                await onSignalFoldersUpdated((nextFolders) => {
+                    applyFoldersList(nextFolders);
+                }),
+            );
+            unlisteners.push(
                 await onSignalSyncProgress((payload) => {
                     if (payload.stage === "idle") {
                         syncBanner = null;
                     } else if (payload.stage === "complete") {
                         syncBanner = payload.detail;
                         void refreshThreads();
+                        void refreshFolders();
                         if (selectedThreadId) void selectThread(selectedThreadId);
                         setTimeout(() => {
                             if (syncBanner === payload.detail) syncBanner = null;
@@ -2018,7 +2115,7 @@
             if (current.device_name) deviceName = current.device_name;
             statusError = current.error;
             if (current.status === "connected") {
-                await refreshThreads();
+                await Promise.all([refreshThreads(), refreshFolders()]);
             }
         } catch (err) {
             actionError = `${err}`;
@@ -2295,6 +2392,59 @@
                     </button>
                 </div>
 
+                {#if sidebarSearchMode !== "messages"}
+                    <div class="folder-tabs" role="tablist" aria-label="Signal chat folders">
+                        <button
+                            class="folder-tab"
+                            class:active={activeFolder === null}
+                            type="button"
+                            role="tab"
+                            aria-selected={activeFolder === null}
+                            onclick={() => (activeFolderId = null)}
+                        >
+                            <span>All chats</span>
+                            {#if customFolders.length > 0 && allChatsUnreadCount > 0}
+                                <span class="folder-tab-badge">
+                                    {allChatsUnreadCount > 99 ? "99+" : allChatsUnreadCount}
+                                </span>
+                            {/if}
+                        </button>
+                        {#each customFolders as folder (folder.id)}
+                            {@const unreadInFolder = countFolderUnread(threads, folder)}
+                            <button
+                                class="folder-tab"
+                                class:active={activeFolder?.id === folder.id}
+                                type="button"
+                                role="tab"
+                                aria-selected={activeFolder?.id === folder.id}
+                                title={`${folder.name} (right-click to edit)`}
+                                onclick={() => (activeFolderId = folder.id)}
+                                ondblclick={() => openFolderModal(folder.id)}
+                                oncontextmenu={(e) => {
+                                    e.preventDefault();
+                                    openFolderModal(folder.id);
+                                }}
+                            >
+                                <span class="folder-tab-name">{folder.name}</span>
+                                {#if unreadInFolder > 0}
+                                    <span class="folder-tab-badge">
+                                        {unreadInFolder > 99 ? "99+" : unreadInFolder}
+                                    </span>
+                                {/if}
+                            </button>
+                        {/each}
+                        <button
+                            class="folder-tab manage-tab"
+                            type="button"
+                            title={customFolders.length === 0 ? "Create chat folder" : "Manage chat folders"}
+                            aria-label={customFolders.length === 0 ? "Create chat folder" : "Manage chat folders"}
+                            onclick={() => openFolderModal(customFolders.length === 0 ? "__new__" : null)}
+                        >
+                            {customFolders.length === 0 ? "+ Folder" : "⚙"}
+                        </button>
+                    </div>
+                {/if}
+
                 {#if isSearching || sidebarSearchMode === "messages"}
                     <div class="search-mode-tabs">
                         <button
@@ -2351,7 +2501,20 @@
                     {:else if threadsLoading && threads.length === 0}
                         <p class="empty-note">Loading conversations…</p>
                     {:else if filteredThreads.length === 0}
-                        <p class="empty-note">No matching conversations or contacts.</p>
+                        {#if activeFolder && !isSearching}
+                            <div class="folder-empty-box">
+                                <p class="empty-note">No chats in “{activeFolder.name}”.</p>
+                                <button
+                                    class="secondary-btn compact"
+                                    type="button"
+                                    onclick={() => openFolderModal(activeFolder.id)}
+                                >
+                                    Edit folder
+                                </button>
+                            </div>
+                        {:else}
+                            <p class="empty-note">No matching conversations or contacts.</p>
+                        {/if}
                     {:else}
                         {#if pinnedThreads.length > 0}
                             <div class="section-label">Pinned</div>
@@ -2549,7 +2712,41 @@
                                         >
                                             {selectedThread.is_archived ? "Unarchive chat" : "Archive chat"}
                                         </button>
+                                        {#if !selectedThread.is_blocked && !selectedThread.is_archived}
+                                            <div class="menu-divider"></div>
+                                            <div class="menu-section-label">Folders</div>
+                                            {#each customFolders as folder (folder.id)}
+                                                {@const inFolder = isThreadInFolderMembership(
+                                                    selectedThread,
+                                                    folder,
+                                                )}
+                                                <button
+                                                    class="menu-item"
+                                                    type="button"
+                                                    role="menuitemcheckbox"
+                                                    aria-checked={inFolder}
+                                                    disabled={folderMenuBusy}
+                                                    onclick={() => void toggleSelectedThreadFolder(folder)}
+                                                >
+                                                    {inFolder ? `✓ ${folder.name}` : `  ${folder.name}`}
+                                                </button>
+                                            {/each}
+                                            <button
+                                                class="menu-item"
+                                                type="button"
+                                                role="menuitem"
+                                                onclick={() =>
+                                                    openFolderModal(
+                                                        customFolders.length === 0 ? "__new__" : null,
+                                                    )}
+                                            >
+                                                {customFolders.length === 0
+                                                    ? "+ New folder…"
+                                                    : "Manage folders…"}
+                                            </button>
+                                        {/if}
                                         {#if !selectedThread.is_note_to_self}
+                                            <div class="menu-divider"></div>
                                             <button
                                                 class="menu-item danger"
                                                 type="button"
@@ -3294,6 +3491,19 @@
         />
     {/if}
 
+    {#if folderModalOpen}
+        <SignalFolderModal
+            {folders}
+            {threads}
+            initialFolderId={folderModalInitialId}
+            onUpdated={applyFoldersList}
+            onClose={() => {
+                folderModalOpen = false;
+                folderModalInitialId = null;
+            }}
+        />
+    {/if}
+
     {#if lightbox}
         <div
             class="lightbox"
@@ -3559,6 +3769,79 @@
         display: flex;
         gap: 6px;
         border-bottom: 1px solid var(--border);
+    }
+
+    .folder-tabs {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        padding: 6px 8px;
+        border-bottom: 1px solid var(--border);
+        overflow-x: auto;
+        scrollbar-width: thin;
+        flex: none;
+    }
+
+    .folder-tab {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        flex: none;
+        max-width: 140px;
+        padding: 4px 9px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: transparent;
+        color: var(--muted);
+        font: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        white-space: nowrap;
+    }
+
+    .folder-tab:hover {
+        background: var(--hover);
+        color: var(--text);
+    }
+
+    .folder-tab.active {
+        background: color-mix(in srgb, #3a76f0 20%, var(--card));
+        border-color: color-mix(in srgb, #3a76f0 55%, var(--border));
+        color: var(--text);
+    }
+
+    .folder-tab.manage-tab {
+        margin-left: auto;
+        padding: 4px 8px;
+    }
+
+    .folder-tab-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .folder-tab-badge {
+        min-width: 16px;
+        height: 16px;
+        padding: 0 4px;
+        border-radius: 999px;
+        background: #3a76f0;
+        color: #fff;
+        font-size: 10px;
+        font-weight: 700;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+    }
+
+    .folder-empty-box {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 8px;
+        padding: 16px 10px;
     }
 
     .search-mode-tabs {
@@ -3952,6 +4235,21 @@
 
     .menu-item.danger {
         color: #ff7a7a;
+    }
+
+    .menu-divider {
+        height: 1px;
+        background: var(--border);
+        margin: 3px 6px;
+    }
+
+    .menu-section-label {
+        padding: 3px 10px 2px;
+        font-size: 10.5px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--muted);
     }
 
     .chat-header h3 {

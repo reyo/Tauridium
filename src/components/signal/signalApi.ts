@@ -273,6 +273,30 @@ export interface SetGifConfigParams {
     giphyApiKey?: string | null;
 }
 
+export interface SignalChatFolder {
+    id: string;
+    name: string;
+    position: number;
+    is_all_chats: boolean;
+    show_only_unread: boolean;
+    show_muted_chats: boolean;
+    include_all_individual_chats: boolean;
+    include_all_group_chats: boolean;
+    included_thread_ids: string[];
+    excluded_thread_ids: string[];
+}
+
+export interface SaveFolderParams {
+    id?: string | null;
+    name: string;
+    showOnlyUnread?: boolean;
+    showMutedChats?: boolean;
+    includeAllIndividualChats?: boolean;
+    includeAllGroupChats?: boolean;
+    includedThreadIds?: string[];
+    excludedThreadIds?: string[];
+}
+
 function mapQuoteInput(quote?: SendQuoteInput | null) {
     if (!quote) return null;
     return {
@@ -528,6 +552,33 @@ export function signalSendGif(
     return invoke<SignalMessage>("signal_send_gif", { threadId, mediaUrl, title });
 }
 
+export function signalListFolders(): Promise<SignalChatFolder[]> {
+    return invoke<SignalChatFolder[]>("signal_list_folders");
+}
+
+export function signalSaveFolder(params: SaveFolderParams): Promise<SignalChatFolder[]> {
+    return invoke<SignalChatFolder[]>("signal_save_folder", {
+        payload: {
+            id: params.id ?? null,
+            name: params.name,
+            showOnlyUnread: params.showOnlyUnread ?? false,
+            showMutedChats: params.showMutedChats ?? true,
+            includeAllIndividualChats: params.includeAllIndividualChats ?? false,
+            includeAllGroupChats: params.includeAllGroupChats ?? false,
+            includedThreadIds: params.includedThreadIds ?? [],
+            excludedThreadIds: params.excludedThreadIds ?? [],
+        },
+    });
+}
+
+export function signalDeleteFolder(id: string): Promise<SignalChatFolder[]> {
+    return invoke<SignalChatFolder[]>("signal_delete_folder", { id });
+}
+
+export function signalReorderFolders(orderedIds: string[]): Promise<SignalChatFolder[]> {
+    return invoke<SignalChatFolder[]>("signal_reorder_folders", { orderedIds });
+}
+
 export function onSignalLinkingUri(
     handler: (payload: SignalLinkingUriEvent) => void,
 ): Promise<UnlistenFn> {
@@ -576,6 +627,12 @@ export function onSignalTypingUpdated(
 
 export function onSignalThreadsUpdated(handler: () => void): Promise<UnlistenFn> {
     return listen("signal_threads_updated", () => handler());
+}
+
+export function onSignalFoldersUpdated(
+    handler: (payload: SignalChatFolder[]) => void,
+): Promise<UnlistenFn> {
+    return listen<SignalChatFolder[]>("signal_folders_updated", (event) => handler(event.payload));
 }
 
 export function onSignalReceiptUpdated(

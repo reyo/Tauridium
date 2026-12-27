@@ -94,6 +94,58 @@ pub(crate) fn snapshot(app: &AppHandle) -> Snapshot {
 }
 
 #[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MenuBarPalette {
+    pub background: u32,
+    pub hover_background: u32,
+    pub text: u32,
+    pub muted_text: u32,
+    pub border: u32,
+    pub custom_draw: bool,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn menu_bar_palette(theme: &str, high_contrast: bool) -> MenuBarPalette {
+    if high_contrast {
+        return MenuBarPalette {
+            background: 0,
+            hover_background: 0,
+            text: 0,
+            muted_text: 0,
+            border: 0,
+            custom_draw: false,
+        };
+    }
+    match theme {
+        // Win32 COLORREF is 0x00BBGGRR, matching Tauridium's CSS variables in App.svelte.
+        "light" => MenuBarPalette {
+            background: 0x00f8_f4f3,       // --bg: #f3f4f8
+            hover_background: 0x00f0_e7e4, // --hover: #e4e7f0
+            text: 0x0030_201c,             // --text: #1c2030
+            muted_text: 0x0080_625b,       // --muted: #5b6280
+            border: 0x00e6_dad6,           // --border: #d6dae6
+            custom_draw: true,
+        },
+        "oled" => MenuBarPalette {
+            background: 0x0000_0000,       // --bg: #000000
+            hover_background: 0x0012_1212, // --hover: #121212
+            text: 0x00f5_f5f5,             // --text: #f5f5f5
+            muted_text: 0x00a3_a3a3,       // --muted: #a3a3a3
+            border: 0x0024_2424,           // --border: #242424
+            custom_draw: true,
+        },
+        _ => MenuBarPalette {
+            background: 0x0030_221f,       // --bg: #1f2230
+            hover_background: 0x003a_2a26, // --hover: #262a3a
+            text: 0x00ef_e8e8,             // --text: #e8e8ef
+            muted_text: 0x00b5_a09a,       // --muted: #9aa0b5
+            border: 0x0045_342f,           // --border: #2f3445
+            custom_draw: true,
+        },
+    }
+}
+
+#[cfg(any(windows, test))]
 pub(crate) fn resolved_tauri_theme(theme: &str, high_contrast: bool) -> tauri::Theme {
     if high_contrast || theme == "light" {
         tauri::Theme::Light
@@ -511,5 +563,24 @@ mod tests {
         assert_eq!(resolved_tauri_theme("oled", false), tauri::Theme::Dark);
         assert_eq!(resolved_tauri_theme("dark", true), tauri::Theme::Light);
         assert_eq!(resolved_tauri_theme("oled", true), tauri::Theme::Light);
+    }
+
+    #[test]
+    fn menu_bar_palette_matches_tauridium_themes_and_yields_to_high_contrast() {
+        let dark = menu_bar_palette("dark", false);
+        assert!(dark.custom_draw);
+        assert_eq!(dark.background, 0x0030_221f);
+        assert_eq!(dark.text, 0x00ef_e8e8);
+
+        let oled = menu_bar_palette("oled", false);
+        assert!(oled.custom_draw);
+        assert_eq!(oled.background, 0x0000_0000);
+
+        let light = menu_bar_palette("light", false);
+        assert!(light.custom_draw);
+        assert_eq!(light.background, 0x00f8_f4f3);
+        assert_eq!(light.text, 0x0030_201c);
+
+        assert!(!menu_bar_palette("dark", true).custom_draw);
     }
 }

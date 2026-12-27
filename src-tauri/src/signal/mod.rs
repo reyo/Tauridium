@@ -1,5 +1,6 @@
 //! Native Signal Messenger client backed by `presage` and `presage-store-sqlite`.
 
+mod folders;
 mod gif;
 mod groups;
 mod history;
@@ -9,6 +10,7 @@ pub(crate) mod types;
 use crate::services::badges::notify_service_message;
 use crate::AppState;
 use base64::Engine;
+use folders::{mutate_storage_folders, sort_folders, FolderMutation, SaveFolderInput};
 use futures::{future, pin_mut, AsyncReadExt, StreamExt};
 use gif::{
     download_gif_media, normalize_gif_provider, search_gifs, SignalGifConfig, SignalGifItem,
@@ -62,16 +64,17 @@ use types::{
     encode_hex, encode_thread_id, extract_data_message, extract_display_message,
     extract_display_message_in_thread, extract_edit_message, extract_reaction,
     extract_remote_delete, guess_mime_type, make_message_id, map_attachments, map_body_ranges,
-    parse_thread_id, render_qr_svg, summarize_reactions, EVENT_LINKING_URI, EVENT_MESSAGE_DELETED,
-    EVENT_MESSAGE_EDITED, EVENT_MESSAGE_RECEIVED, EVENT_REACTION_UPDATED, EVENT_RECEIPT_UPDATED,
-    EVENT_STATUS_CHANGED, EVENT_THREADS_UPDATED, EVENT_TYPING_UPDATED,
+    parse_thread_id, render_qr_svg, summarize_reactions, EVENT_FOLDERS_UPDATED, EVENT_LINKING_URI,
+    EVENT_MESSAGE_DELETED, EVENT_MESSAGE_EDITED, EVENT_MESSAGE_RECEIVED, EVENT_REACTION_UPDATED,
+    EVENT_RECEIPT_UPDATED, EVENT_STATUS_CHANGED, EVENT_THREADS_UPDATED, EVENT_TYPING_UPDATED,
 };
 pub(crate) use types::{
-    SignalAttachmentData, SignalBodyRange, SignalConnectionStatus, SignalGroupInfo,
-    SignalLinkingUriEvent, SignalMessage, SignalMessageDeletedEvent, SignalMessageEditedEvent,
-    SignalMessageReceivedEvent, SignalQuote, SignalReaction, SignalReactionUpdatedEvent,
-    SignalReceiptUpdatedEvent, SignalSearchResult, SignalStatusChangedEvent, SignalStatusResponse,
-    SignalThreadSummary, SignalTypingUpdatedEvent, SIGNAL_RECIPE_ID,
+    SignalAttachmentData, SignalBodyRange, SignalChatFolder, SignalConnectionStatus,
+    SignalGroupInfo, SignalLinkingUriEvent, SignalMessage, SignalMessageDeletedEvent,
+    SignalMessageEditedEvent, SignalMessageReceivedEvent, SignalQuote, SignalReaction,
+    SignalReactionUpdatedEvent, SignalReceiptUpdatedEvent, SignalSearchResult,
+    SignalStatusChangedEvent, SignalStatusResponse, SignalThreadSummary, SignalTypingUpdatedEvent,
+    SIGNAL_RECIPE_ID,
 };
 
 const DEFAULT_DEVICE_NAME: &str = "Tauridium";
@@ -188,6 +191,29 @@ pub(crate) struct UpdateGroupArgs {
     remove_member_ids: Vec<String>,
 }
 
+fn default_show_muted_chats() -> bool {
+    true
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SaveFolderArgs {
+    id: Option<String>,
+    name: String,
+    #[serde(default)]
+    show_only_unread: bool,
+    #[serde(default = "default_show_muted_chats")]
+    show_muted_chats: bool,
+    #[serde(default)]
+    include_all_individual_chats: bool,
+    #[serde(default)]
+    include_all_group_chats: bool,
+    #[serde(default)]
+    included_thread_ids: Vec<String>,
+    #[serde(default)]
+    excluded_thread_ids: Vec<String>,
+}
+
 enum WorkerCommand {
     Startup,
     StartLinking {
@@ -299,6 +325,18 @@ enum WorkerCommand {
         thread_id: String,
         unread: bool,
         reply: oneshot::Sender<Result<(), String>>,
+    },
+    SaveFolder {
+        args: SaveFolderArgs,
+        reply: oneshot::Sender<Result<Vec<SignalChatFolder>, String>>,
+    },
+    DeleteFolder {
+        id: String,
+        reply: oneshot::Sender<Result<Vec<SignalChatFolder>, String>>,
+    },
+    ReorderFolders {
+        ordered_ids: Vec<String>,
+        reply: oneshot::Sender<Result<Vec<SignalChatFolder>, String>>,
     },
     SyncContacts {
         reply: oneshot::Sender<Result<(), String>>,
@@ -612,6 +650,21 @@ fn run_worker_thread(
                         let _ = reply.send(handle_set_unread(app, inner, &thread_id, unread).await);
                     });
                 }
+                WorkerCommand::SaveFolder { args, reply } => {
+                    tokio::task::spawn_local(async move {
+                        let _ = reply.send(handle_save_folder(app, inner, args).await);
+                    });
+                }
+                WorkerCommand::DeleteFolder { id, reply } => {
+                    tokio::task::spawn_local(async move {
+                        let _ = reply.send(handle_delete_folder(app, inner, id).await);
+                    });
+                }
+                WorkerCommand::ReorderFolders { ordered_ids, reply } => {
+                    tokio::task::spawn_local(async move {
+                        let _ = reply.send(handle_reorder_folders(app, inner, ordered_ids).await);
+                    });
+                }
                 WorkerCommand::SyncContacts { reply } => {
                     tokio::task::spawn_local(async move {
                         let _ = reply.send(handle_sync_contacts(app, inner).await);
@@ -756,16 +809,19 @@ async fn run_metadata_and_profile_sync(
     let mut meta_copy = inner.lock().unwrap().meta.clone();
     let _ = sync_storage_metadata(manager, &mut meta_copy).await;
     let _ = refresh_missing_profile_names(manager, &meta_copy.hidden, &blocked).await;
+    let folders_snapshot = meta_copy.folders.clone();
     {
         let mut guard = inner.lock().unwrap();
         guard.blocked = blocked;
         guard.meta.pinned_order = meta_copy.pinned_order;
         guard.meta.archived = meta_copy.archived;
         guard.meta.hidden = meta_copy.hidden;
+        guard.meta.folders = meta_copy.folders;
         guard.meta.marked_unread.extend(meta_copy.marked_unread);
     }
     persist_meta(app, inner);
     sync_tauridium_unread(app, inner);
+    emit_to_main(app, EVENT_FOLDERS_UPDATED, &folders_snapshot);
     emit_to_main(app, EVENT_THREADS_UPDATED, &serde_json::json!({}));
 }
 
@@ -776,6 +832,7 @@ async fn handle_startup(app: AppHandle, inner: Arc<Mutex<SignalInner>>) {
     }
 
     let loaded_meta = SignalMeta::load(&dir);
+    let initial_folders = loaded_meta.folders.clone();
     inner.lock().unwrap().meta = loaded_meta;
 
     let store = match open_signal_store(&app).await {
@@ -815,6 +872,7 @@ async fn handle_startup(app: AppHandle, inner: Arc<Mutex<SignalInner>>) {
                 (guard.generation, rx)
             };
             sync_tauridium_unread(&app, &inner);
+            emit_to_main(&app, EVENT_FOLDERS_UPDATED, &initial_folders);
             emit_to_main(
                 &app,
                 EVENT_STATUS_CHANGED,
@@ -4289,6 +4347,68 @@ async fn handle_leave_group(
     Ok(())
 }
 
+async fn handle_mutate_folders(
+    app: AppHandle,
+    inner: Arc<Mutex<SignalInner>>,
+    mutation: FolderMutation,
+) -> Result<Vec<SignalChatFolder>, String> {
+    let mut manager = require_manager(&inner)?;
+    let folders = mutate_storage_folders(&mut manager, mutation).await?;
+    {
+        let mut guard = inner.lock().unwrap();
+        guard.meta.folders = folders.clone();
+    }
+    persist_meta(&app, &inner);
+    emit_to_main(&app, EVENT_FOLDERS_UPDATED, &folders);
+    Ok(folders)
+}
+
+async fn handle_save_folder(
+    app: AppHandle,
+    inner: Arc<Mutex<SignalInner>>,
+    args: SaveFolderArgs,
+) -> Result<Vec<SignalChatFolder>, String> {
+    handle_mutate_folders(
+        app,
+        inner,
+        FolderMutation::Save(SaveFolderInput {
+            id: args.id,
+            name: args.name,
+            show_only_unread: args.show_only_unread,
+            show_muted_chats: args.show_muted_chats,
+            include_all_individual_chats: args.include_all_individual_chats,
+            include_all_group_chats: args.include_all_group_chats,
+            included_thread_ids: args.included_thread_ids,
+            excluded_thread_ids: args.excluded_thread_ids,
+        }),
+    )
+    .await
+}
+
+async fn handle_delete_folder(
+    app: AppHandle,
+    inner: Arc<Mutex<SignalInner>>,
+    id: String,
+) -> Result<Vec<SignalChatFolder>, String> {
+    handle_mutate_folders(
+        app,
+        inner,
+        FolderMutation::Delete {
+            id,
+            now_ms: now_millis(),
+        },
+    )
+    .await
+}
+
+async fn handle_reorder_folders(
+    app: AppHandle,
+    inner: Arc<Mutex<SignalInner>>,
+    ordered_ids: Vec<String>,
+) -> Result<Vec<SignalChatFolder>, String> {
+    handle_mutate_folders(app, inner, FolderMutation::Reorder(ordered_ids)).await
+}
+
 async fn handle_sync_contacts(
     app: AppHandle,
     inner: Arc<Mutex<SignalInner>>,
@@ -4344,6 +4464,7 @@ async fn handle_unlink(app: AppHandle, inner: Arc<Mutex<SignalInner>>) -> Result
     }
 
     sync_tauridium_unread(&app, &inner);
+    emit_to_main(&app, EVENT_FOLDERS_UPDATED, &Vec::<SignalChatFolder>::new());
     emit_to_main(
         &app,
         EVENT_STATUS_CHANGED,
@@ -4836,6 +4957,52 @@ pub(crate) async fn signal_send_gif(
     };
     request_worker(app, &state, |reply| WorkerCommand::SendAttachment {
         args,
+        reply,
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) fn signal_list_folders(state: State<'_, SignalState>) -> Vec<SignalChatFolder> {
+    let mut folders = state.inner.lock().unwrap().meta.folders.clone();
+    sort_folders(&mut folders);
+    folders
+}
+
+#[tauri::command]
+pub(crate) async fn signal_save_folder(
+    app: AppHandle,
+    state: State<'_, SignalState>,
+    payload: SaveFolderArgs,
+) -> Result<Vec<SignalChatFolder>, String> {
+    request_worker(app, &state, |reply| WorkerCommand::SaveFolder {
+        args: payload,
+        reply,
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn signal_delete_folder(
+    app: AppHandle,
+    state: State<'_, SignalState>,
+    id: String,
+) -> Result<Vec<SignalChatFolder>, String> {
+    request_worker(app, &state, |reply| WorkerCommand::DeleteFolder {
+        id,
+        reply,
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn signal_reorder_folders(
+    app: AppHandle,
+    state: State<'_, SignalState>,
+    ordered_ids: Vec<String>,
+) -> Result<Vec<SignalChatFolder>, String> {
+    request_worker(app, &state, |reply| WorkerCommand::ReorderFolders {
+        ordered_ids,
         reply,
     })
     .await

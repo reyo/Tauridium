@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.4.0] - 2026-12-27
+
+### Added
+
+- Native Signal Messenger chat folders synced end-to-end encrypted via Signal Storage Service (`ChatFolderRecord`):
+  - Read and sync Signal chat folders automatically on startup, manual sync (`↻`), and live `FetchLatest(StorageManifest)` updates, persisted locally in `meta.json`.
+  - Display horizontal folder tabs (`All chats` + custom folders) with per-folder unread counts and filtering across all Signal folder rules (1:1/group bulk rules, included/excluded chats, unread-only, and muted chat visibility).
+  - Create, edit, reorder (`↑`/`↓`), delete (with Signal soft-delete tombstones), and quick-toggle chats in folders from the conversation `⋯` menu or the `Chat folders` manager modal, writing safely back to Signal Storage Service with `409 Conflict` retries and triggering immediate sync on phones and linked devices.
+
+### Fixed
+
+- Windows classic Win32 menu bar visual integration across Dark, OLED, and Light themes:
+  - Custom-paint the classic menu bar (`WM_UAHDRAWMENU`, `WM_UAHDRAWMENUITEM`, and the 1px `WM_NCACTIVATE` / `WM_NCPAINT` separator) using Tauridium's exact theme palettes (Dark `#1f2230`, OLED `#000000`, Light `#f3f4f8`) instead of `muda`'s hardcoded `#2B2B2B` gray, while yielding cleanly to Windows High Contrast mode.
+
 ## [1.3.1] - 2026-12-27
 
 ### Fixed

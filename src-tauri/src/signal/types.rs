@@ -21,6 +21,7 @@ pub(crate) const EVENT_MESSAGE_DELETED: &str = "signal_message_deleted";
 pub(crate) const EVENT_MESSAGE_EDITED: &str = "signal_message_edited";
 pub(crate) const EVENT_TYPING_UPDATED: &str = "signal_typing_updated";
 pub(crate) const EVENT_THREADS_UPDATED: &str = "signal_threads_updated";
+pub(crate) const EVENT_FOLDERS_UPDATED: &str = "signal_folders_updated";
 pub(crate) const EVENT_RECEIPT_UPDATED: &str = "signal_receipt_updated";
 pub(crate) const EVENT_REACTION_UPDATED: &str = "signal_reaction_updated";
 pub(crate) const EVENT_SYNC_PROGRESS: &str = "signal_sync_progress";
@@ -238,6 +239,30 @@ pub(crate) struct SignalGroupInfo {
     pub is_admin: bool,
     pub members: Vec<SignalGroupMember>,
     pub pending_count: usize,
+}
+
+fn default_show_muted_chats() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SignalChatFolder {
+    pub id: String,
+    pub name: String,
+    pub position: u32,
+    pub is_all_chats: bool,
+    #[serde(default)]
+    pub show_only_unread: bool,
+    #[serde(default = "default_show_muted_chats")]
+    pub show_muted_chats: bool,
+    #[serde(default)]
+    pub include_all_individual_chats: bool,
+    #[serde(default)]
+    pub include_all_group_chats: bool,
+    #[serde(default)]
+    pub included_thread_ids: Vec<String>,
+    #[serde(default)]
+    pub excluded_thread_ids: Vec<String>,
 }
 
 pub(crate) fn encode_thread_id(thread: &Thread) -> String {

@@ -1,4 +1,5 @@
-use super::types::{encode_thread_id, SignalBodyRange};
+use super::folders::{build_contact_phone_maps, chat_folder_from_record, sort_folders};
+use super::types::{encode_thread_id, SignalBodyRange, SignalChatFolder};
 use crate::{read_persistent, write_atomic};
 use presage::libsignal_service::configuration::ServiceCredentials;
 use presage::libsignal_service::master_key::StorageServiceKey;
@@ -33,7 +34,7 @@ pub(crate) struct StoredMessageEdit {
 }
 
 /// Minimal local metadata that `presage-store-sqlite` does not store directly
-/// (pins, archive/hidden/mute flags, unread counts, receipt watermarks, edits, deletes, expirations).
+/// (pins, archive/hidden/mute flags, chat folders, unread counts, receipt watermarks, edits, deletes, expirations).
 /// Blocked threads and profiles live in `presage`'s own SQLite tables.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -52,6 +53,7 @@ pub(crate) struct SignalMeta {
     pub edits: HashMap<String, HashMap<u64, StoredMessageEdit>>,
     pub viewed_once: HashMap<String, HashSet<u64>>,
     pub expirations: HashMap<String, HashMap<u64, u64>>,
+    pub folders: Vec<SignalChatFolder>,
     pub gif_provider: Option<String>,
     pub gif_klipy_api_key: Option<String>,
     pub gif_giphy_api_key: Option<String>,
@@ -391,15 +393,22 @@ pub(crate) async fn sync_storage_metadata(
     let ids: Vec<Vec<u8>> = manifest
         .identifiers
         .iter()
-        .filter(|id| matches!(id.r#type(), Type::Account | Type::Contact | Type::Groupv2))
+        .filter(|id| {
+            matches!(
+                id.r#type(),
+                Type::Account | Type::Contact | Type::Groupv2 | Type::ChatFolder
+            )
+        })
         .map(|id| id.raw.clone())
         .collect();
 
+    let phone_maps = build_contact_phone_maps(manager.store()).await;
     let mut next_pinned = HashMap::new();
     let mut saw_account = false;
     let mut next_archived = HashSet::new();
     let mut next_hidden = HashSet::new();
     let mut next_marked_unread = HashSet::new();
+    let mut next_folders: Vec<SignalChatFolder> = Vec::new();
 
     for chunk in ids.chunks(100) {
         let Ok(records) = storage
@@ -450,6 +459,13 @@ pub(crate) async fn sync_storage_metadata(
                         next_marked_unread.insert(thread_id);
                     }
                 }
+                Some(storage_record::Record::ChatFolder(folder)) => {
+                    if let Some(parsed) =
+                        chat_folder_from_record(&folder, &phone_maps.e164_to_thread)
+                    {
+                        next_folders.push(parsed);
+                    }
+                }
                 _ => {}
             }
         }
@@ -461,6 +477,8 @@ pub(crate) async fn sync_storage_metadata(
     meta.archived = next_archived;
     meta.hidden = next_hidden;
     meta.marked_unread.extend(next_marked_unread);
+    sort_folders(&mut next_folders);
+    meta.folders = next_folders;
     Ok(())
 }
 

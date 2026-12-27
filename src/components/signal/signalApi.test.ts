@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
     SIGNAL_RECIPE_ID,
+    onSignalFoldersUpdated,
     onSignalLinkingUri,
     onSignalMessageDeleted,
     onSignalMessageEdited,
@@ -14,6 +15,7 @@ import {
     onSignalThreadsUpdated,
     onSignalTypingUpdated,
     signalCreateGroup,
+    signalDeleteFolder,
     signalDeleteMessage,
     signalEditMessage,
     signalForwardMessage,
@@ -25,9 +27,12 @@ import {
     signalGetSpecialMedia,
     signalGetStatus,
     signalLeaveGroup,
+    signalListFolders,
     signalListThreads,
     signalMarkRead,
     signalMarkViewOnceViewed,
+    signalReorderFolders,
+    signalSaveFolder,
     signalSearchGifs,
     signalSearchMessages,
     signalSendAttachment,
@@ -312,6 +317,35 @@ describe("signalApi", () => {
             mediaUrl: "https://static.klipy.com/cat.mp4",
             title: "Cat",
         });
+
+        await signalListFolders();
+        expect(invoke).toHaveBeenCalledWith("signal_list_folders");
+
+        await signalSaveFolder({
+            name: "Work",
+            includeAllGroupChats: true,
+            includedThreadIds: ["contact:abc"],
+        });
+        expect(invoke).toHaveBeenCalledWith("signal_save_folder", {
+            payload: {
+                id: null,
+                name: "Work",
+                showOnlyUnread: false,
+                showMutedChats: true,
+                includeAllIndividualChats: false,
+                includeAllGroupChats: true,
+                includedThreadIds: ["contact:abc"],
+                excludedThreadIds: [],
+            },
+        });
+
+        await signalDeleteFolder("f1");
+        expect(invoke).toHaveBeenCalledWith("signal_delete_folder", { id: "f1" });
+
+        await signalReorderFolders(["f2", "f1"]);
+        expect(invoke).toHaveBeenCalledWith("signal_reorder_folders", {
+            orderedIds: ["f2", "f1"],
+        });
     });
 
     it("subscribes to Signal events and forwards payloads", async () => {
@@ -328,6 +362,7 @@ describe("signalApi", () => {
         const onEdited = vi.fn();
         const onTyping = vi.fn();
         const onThreads = vi.fn();
+        const onFolders = vi.fn();
         const onReceipt = vi.fn();
         const onReaction = vi.fn();
         const onProgress = vi.fn();
@@ -339,6 +374,7 @@ describe("signalApi", () => {
         await onSignalMessageEdited(onEdited);
         await onSignalTypingUpdated(onTyping);
         await onSignalThreadsUpdated(onThreads);
+        await onSignalFoldersUpdated(onFolders);
         await onSignalReceiptUpdated(onReceipt);
         await onSignalReactionUpdated(onReaction);
         await onSignalSyncProgress(onProgress);
@@ -346,6 +382,22 @@ describe("signalApi", () => {
         listeners.get("signal_linking_uri")?.({ payload: { uri: "sgnl://linkdevice?uuid=1", qr_svg: "<svg/>" } });
         listeners.get("signal_status_changed")?.({ payload: { status: "connected", error: null } });
         listeners.get("signal_threads_updated")?.({ payload: {} });
+        listeners.get("signal_folders_updated")?.({
+            payload: [
+                {
+                    id: "f1",
+                    name: "Work",
+                    position: 1,
+                    is_all_chats: false,
+                    show_only_unread: false,
+                    show_muted_chats: true,
+                    include_all_individual_chats: false,
+                    include_all_group_chats: true,
+                    included_thread_ids: [],
+                    excluded_thread_ids: [],
+                },
+            ],
+        });
         listeners.get("signal_receipt_updated")?.({
             payload: { thread_id: "contact:abc", delivered_until: 10, read_until: 10 },
         });
@@ -415,6 +467,20 @@ describe("signalApi", () => {
         expect(onUri).toHaveBeenCalledWith({ uri: "sgnl://linkdevice?uuid=1", qr_svg: "<svg/>" });
         expect(onStatus).toHaveBeenCalledWith({ status: "connected", error: null });
         expect(onThreads).toHaveBeenCalledTimes(1);
+        expect(onFolders).toHaveBeenCalledWith([
+            {
+                id: "f1",
+                name: "Work",
+                position: 1,
+                is_all_chats: false,
+                show_only_unread: false,
+                show_muted_chats: true,
+                include_all_individual_chats: false,
+                include_all_group_chats: true,
+                included_thread_ids: [],
+                excluded_thread_ids: [],
+            },
+        ]);
         expect(onReceipt).toHaveBeenCalledWith({
             thread_id: "contact:abc",
             delivered_until: 10,
