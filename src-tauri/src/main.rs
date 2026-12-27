@@ -39,6 +39,7 @@ mod service_badges;
 mod service_export;
 mod service_menu;
 mod services;
+mod signal;
 mod single_instance;
 mod startup_diagnostics;
 mod storage_security;
@@ -2622,6 +2623,7 @@ fn main() {
         .manage(download_toast::DownloadToastState::default())
         .manage(recent_downloads::RecentDownloads::default())
         .manage(service_menu::ServiceMenuState::default())
+        .manage(signal::SignalState::new())
         .manage(window_chrome::WindowChromeState::default())
         .setup(move |app| {
             startup_diagnostics::log("primary", "tauri.setup.begin", "Tauri setup callback entered");
@@ -2889,6 +2891,7 @@ fn main() {
             }
 
             start_badge_poller(app.handle().clone());
+            app.state::<signal::SignalState>().init(app.handle().clone());
             startup_diagnostics::log("primary", "tauri.setup.completed", "Tauri setup completed successfully");
             Ok(())
         })
@@ -2981,7 +2984,65 @@ fn main() {
             download_toast::dismiss_download_toast,
             download_toast::resize_download_toast,
             app_settings::set_service_zoom,
-            toggle_devtools_command
+            toggle_devtools_command,
+            signal::signal_get_status,
+            signal::signal_start_linking,
+            signal::signal_list_threads,
+            signal::signal_get_messages,
+            signal::signal_send_message,
+            signal::signal_send_attachment,
+            signal::signal_send_reaction,
+            signal::signal_get_avatar,
+            signal::signal_get_attachment,
+            signal::signal_mark_read,
+            signal::signal_set_unread,
+            signal::signal_sync_contacts,
+            signal::signal_unlink,
+            signal::signal_get_gif_config,
+            signal::signal_set_gif_config,
+            signal::signal_search_gifs,
+            signal::signal_send_gif,
+            signal::signal_delete_message,
+            signal::signal_edit_message,
+            signal::signal_send_typing,
+            signal::signal_search_messages,
+            signal::signal_update_thread_state,
+            signal::signal_set_expire_timer,
+            signal::signal_mark_view_once_viewed,
+            signal::signal_get_special_media,
+            signal::signal_forward_message,
+            signal::signal_get_group_info,
+            signal::signal_create_group,
+            signal::signal_update_group,
+            signal::signal_leave_group,
+            signal::signal_list_folders,
+            signal::signal_save_folder,
+            signal::signal_delete_folder,
+            signal::signal_reorder_folders,
+            signal::signal_pin_message,
+            signal::signal_unpin_message,
+            signal::signal_create_poll,
+            signal::signal_vote_poll,
+            signal::signal_terminate_poll,
+            signal::signal_list_thread_media,
+            signal::signal_save_attachment_file,
+            signal::signal_lookup_recipient,
+            signal::signal_respond_message_request,
+            signal::signal_get_safety_number,
+            signal::signal_set_identity_verified,
+            signal::signal_dismiss_safety_change,
+            signal::signal_get_message_info,
+            signal::signal_update_contact_nickname,
+            signal::signal_clear_conversation,
+            signal::signal_get_account_settings,
+            signal::signal_update_account_settings,
+            signal::signal_generate_link_preview,
+            signal::signal_list_sticker_packs,
+            signal::signal_get_sticker_image,
+            signal::signal_install_sticker_pack,
+            signal::signal_remove_sticker_pack,
+            signal::signal_send_sticker,
+            signal::signal_set_chat_theme
             ];
             handler(invoke)
         })
@@ -2989,6 +3050,7 @@ fn main() {
         .expect("failed to launch the Tauri application")
         .run(|_app, _event| {
             if matches!(&_event, tauri::RunEvent::Exit) {
+                _app.state::<signal::SignalState>().shutdown();
                 recent_downloads::flush_on_exit(_app);
             }
             // Clicking the dock icon on macOS shows the window again.

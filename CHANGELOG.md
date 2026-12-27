@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.2.0] - 2026-12-27
+
+### Added
+
+- Built-in native Signal Messenger service powered by `presage` and `presage-store-sqlite` (isolated under `src-tauri/src/signal/` and `src/components/signal/`):
+  - QR device linking, history transfer, and encrypted Storage Service sync (contacts, profiles, avatars, pins, chat folders, archive, timed mute, contact nicknames/notes, verification state, and privacy settings).
+  - Unread badges and desktop notifications wired directly through Tauridium's existing badge and notification helpers.
+  - 1:1 and GroupsV2 chats (roles, avatar upload/clear, invite links, permissions, announcements-only mode, join requests), replies, edits, local/remote delete tombstones, reactions with full emoji picker and `:shortcode:` autocomplete, outgoing text formatting, pinned messages, polls, multi-select bulk forward/delete, global/in-chat search, disappearing timers, All Media gallery, New Chat lookup (`@username`/phone), multi-attachments (Save As, Copy image, view-once), GIF picker (KLIPY/GIPHY), stickers, voice recorder/player (`1x`/`1.5x`/`2x`), draft link previews, per-chat themes, Safety Numbers (v2 60-digit + QR), Message Requests, and Message Info.
+
+### Fixed
+
+- Windows classic Win32 menu bar live theme synchronization (`set_theme`, `WM_SETTINGCHANGE`) and custom palette painting (`WM_UAHDRAWMENU`, `WM_UAHDRAWMENUITEM`, frame separator) matching Tauridium's Dark, OLED, and Light themes while yielding to Windows High Contrast mode.
+
 ## [1.1.0] - 2026-12-23
 
 ### Added

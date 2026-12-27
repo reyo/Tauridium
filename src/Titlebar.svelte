@@ -16,6 +16,7 @@
 
   function update(value: WindowChrome) {
     model = value;
+    document.documentElement.style.colorScheme = value.theme === "light" ? "light" : "dark";
     document.body.classList.add("window-titlebar");
     document.body.classList.toggle("light", value.theme === "light");
     document.body.classList.toggle("oled", value.theme === "oled");
@@ -106,6 +107,7 @@
 </header>
 
 <style>
+  :global(html:has(body.window-titlebar)) { background: transparent; }
   :global(body.window-titlebar) { margin: 0; overflow: hidden; user-select: none; background: transparent; }
   header { box-sizing: border-box; display: flex; align-items: flex-start; gap: 8px; height: 100vh; width: 100vw; overflow: hidden; padding: max(0px, calc(100vh - 24px)) 6px 0; color: var(--text); background: transparent; -webkit-app-region: drag; }
   .menu-bar { display: flex; align-items: flex-start; height: 24px; flex-shrink: 0; -webkit-app-region: no-drag; }
