@@ -45,7 +45,7 @@ const PREFERRED_APP_MODE_FORCE_LIGHT: i32 = 3;
 static CLASSIC_THEME: AtomicU64 = AtomicU64::new(u64::MAX);
 static UXTHEME_MODULE: LazyLock<usize> = LazyLock::new(|| {
     // SAFETY: static NUL-terminated ASCII DLL name; module remains loaded for process lifetime.
-    unsafe { LoadLibraryA(b"uxtheme.dll\0".as_ptr()) as usize }
+    unsafe { LoadLibraryA(c"uxtheme.dll".as_ptr().cast::<u8>()) as usize }
 });
 
 #[repr(C)]
@@ -793,22 +793,20 @@ pub(super) fn colors(app: &AppHandle) -> Result<(), String> {
                 };
                 let main_hwnd = raw_hwnd.0 as HWND;
                 // SAFETY: owned main HWND on UI thread after muda theme state updated.
-                unsafe {
-                    if frame(main_hwnd).is_none() {
-                        ensure_classic_theme_watcher(main_hwnd, &after_handle, palette, true);
-                    }
-                    let _ = apply_dwm_colors(main_hwnd, dark, background, foreground);
-                    if !GetMenu(main_hwnd).is_null() {
-                        DrawMenuBar(main_hwnd);
-                    }
-                    RedrawWindow(
-                        main_hwnd,
-                        ptr::null(),
-                        ptr::null_mut(),
-                        RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW | RDW_ALLCHILDREN,
-                    );
-                    let _ = DwmFlush();
+                if frame(main_hwnd).is_none() {
+                    ensure_classic_theme_watcher(main_hwnd, &after_handle, palette, true);
                 }
+                let _ = apply_dwm_colors(main_hwnd, dark, background, foreground);
+                if !GetMenu(main_hwnd).is_null() {
+                    DrawMenuBar(main_hwnd);
+                }
+                RedrawWindow(
+                    main_hwnd,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW | RDW_ALLCHILDREN,
+                );
+                let _ = DwmFlush();
             });
         } else {
             InvalidateRect(hwnd, ptr::null(), 0);

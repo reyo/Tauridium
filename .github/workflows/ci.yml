@@ -55,6 +55,20 @@ jobs:
         run: cargo install just --locked --version 1.56.0
       - name: Initialize
         run: just init
+      - name: Install protoc 29.3 for Signal protobufs
+        run: |
+          arch="$(uname -m)"
+          case "$arch" in
+            x86_64) protoc_arch="x86_64" ;;
+            aarch64|arm64) protoc_arch="aarch_64" ;;
+            *) echo "Unsupported arch: $arch" >&2; exit 1 ;;
+          esac
+          curl -fsSL "https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-linux-${protoc_arch}.zip" -o "$RUNNER_TEMP/protoc.zip"
+          python3 -m zipfile -e "$RUNNER_TEMP/protoc.zip" "$RUNNER_TEMP/protoc"
+          chmod +x "$RUNNER_TEMP/protoc/bin/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+          echo "PROTOC=$RUNNER_TEMP/protoc/bin/protoc" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/protoc/bin/protoc" --version
       - name: Scan Cargo cache for known malicious crates
         run: just rust-supply-chain-host
       - name: Run canonical gates
@@ -99,6 +113,20 @@ jobs:
         run: cargo install just --locked --version 1.56.0
       - name: Initialize media-complete build environment
         run: just init
+      - name: Install protoc 29.3 for Signal protobufs
+        run: |
+          arch="$(uname -m)"
+          case "$arch" in
+            x86_64) protoc_arch="x86_64" ;;
+            aarch64|arm64) protoc_arch="aarch_64" ;;
+            *) echo "Unsupported arch: $arch" >&2; exit 1 ;;
+          esac
+          curl -fsSL "https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-linux-${protoc_arch}.zip" -o "$RUNNER_TEMP/protoc.zip"
+          python3 -m zipfile -e "$RUNNER_TEMP/protoc.zip" "$RUNNER_TEMP/protoc"
+          chmod +x "$RUNNER_TEMP/protoc/bin/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+          echo "PROTOC=$RUNNER_TEMP/protoc/bin/protoc" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/protoc/bin/protoc" --version
       - name: Scan Cargo cache for known malicious crates
         run: just rust-supply-chain-host
       - name: Install private headless audio test tools
