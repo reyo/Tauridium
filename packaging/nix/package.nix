@@ -7,6 +7,7 @@
   npmHooks,
   nodejs_24,
   pkg-config,
+  protobuf,
   wrapGAppsHook3,
   gtk3,
   webkitgtk_4_1,
@@ -71,7 +72,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
   cargoHash = "sha256-GdhGLCgRSteY6yQXUjVyEM1MTP0WHdHh9YxkjI3MfHw=";
   npmDeps = fetchNpmDeps {
     inherit (finalAttrs) src;
-    hash = "sha256-hDVxL7ZuQko/aRdDICKEU/yzsT9oNY4YTqJqZddc6BY=";
+    hash = "sha256-WcXhVFav5HRQRGAKWJEn8QIspLkGpSEkjN0TeH5NWO8=";
   };
   npmRoot = ".";
   env.npm_config_ignore_scripts = "true";
@@ -80,6 +81,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
     nodejs_24
     npmHooks.npmConfigHook
     pkg-config
+    protobuf
     wrapGAppsHook3
   ];
   buildInputs = [

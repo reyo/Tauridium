@@ -287,6 +287,7 @@
     }
 
     .icon-btn {
+        font-family: inherit;
         border: none;
         background: transparent;
         color: var(--muted);

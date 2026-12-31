@@ -136,6 +136,7 @@
     }
 
     .spoiler-mask {
+        font-family: inherit;
         display: inline;
         border: none;
         padding: 0 4px;

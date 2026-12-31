@@ -233,6 +233,7 @@
     }
 
     .mini-btn {
+        font-family: inherit;
         border: 1px solid var(--border);
         background: transparent;
         color: var(--text);

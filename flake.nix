@@ -167,6 +167,7 @@
               dbus
               just
               pkg-config
+              protobuf
               gst_all_1.gstreamer
               git
               appstream

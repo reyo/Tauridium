@@ -53,6 +53,7 @@ LINUX_REQUIRED_TOOLS = (
   "file",
   "make",
   "patchelf",
+  "protoc",
   "rpmbuild",
   "wget",
 )
@@ -84,6 +85,7 @@ APT_PACKAGES = (
   "gstreamer1.0-pulseaudio",
   "gstreamer1.0-alsa",
   "patchelf",
+  "protobuf-compiler",
   "rpm",
 )
 DNF_PACKAGES = (
@@ -98,6 +100,7 @@ DNF_PACKAGES = (
   "librsvg2-devel",
   "libxdo-devel",
   "patchelf",
+  "protobuf-compiler",
   "rpm-build",
   "gstreamer1",
   "gstreamer1-plugins-base",
@@ -117,6 +120,7 @@ PACMAN_PACKAGES = (
   "librsvg",
   "xdotool",
   "patchelf",
+  "protobuf",
   "rpm-tools",
   "gstreamer",
   "gst-plugins-base",
@@ -134,6 +138,7 @@ APK_PACKAGES = (
   "libayatana-appindicator-dev",
   "librsvg",
   "patchelf",
+  "protoc",
   "rpm",
   "gstreamer-tools",
   "gst-plugins-base",
@@ -150,6 +155,7 @@ ZYPPER_PACKAGES = (
   "libappindicator3-1",
   "librsvg-devel",
   "patchelf",
+  "protobuf-devel",
   "rpm-build",
   "gstreamer-utils",
   "gstreamer-plugins-base",

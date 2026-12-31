@@ -153,6 +153,7 @@
 
     .field input,
     .option-row input {
+        font-family: inherit;
         padding: 7px 9px;
         border-radius: 7px;
         border: 1px solid var(--border);

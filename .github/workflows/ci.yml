@@ -181,6 +181,33 @@ jobs:
         run: cargo install just --locked --version 1.56.0
       - name: Verify native PowerShell initialization path
         run: just init-self-test
+      - name: Install protoc and native Signal build tools
+        run: |
+          $protocDir = Join-Path $env:RUNNER_TEMP "protoc"
+          $protocZip = Join-Path $env:RUNNER_TEMP "protoc.zip"
+          Invoke-WebRequest -Uri "https://github.com/protocolbuffers/protobuf/releases/download/v29.3/protoc-29.3-win64.zip" -OutFile $protocZip
+          Expand-Archive -Path $protocZip -DestinationPath $protocDir -Force
+          $protocBin = Join-Path $protocDir "bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $protocBin
+          Add-Content -Path $env:GITHUB_ENV -Value ("PROTOC=" + (Join-Path $protocBin "protoc.exe"))
+          if (Test-Path "C:\Strawberry\perl\bin") {
+            Add-Content -Path $env:GITHUB_PATH -Value "C:\Strawberry\perl\bin"
+            $env:PATH = "C:\Strawberry\perl\bin;$env:PATH"
+          } elseif (-not (Get-Command perl -ErrorAction SilentlyContinue)) {
+            choco install strawberryperl -y --no-progress
+            if (Test-Path "C:\Strawberry\perl\bin") {
+              Add-Content -Path $env:GITHUB_PATH -Value "C:\Strawberry\perl\bin"
+              $env:PATH = "C:\Strawberry\perl\bin;$env:PATH"
+            }
+          }
+          if ($env:PROCESSOR_ARCHITECTURE -ne 'ARM64' -and -not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            if (Test-Path "C:\Program Files\NASM") {
+              Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\NASM"
+              $env:PATH = "C:\Program Files\NASM;$env:PATH"
+            }
+          }
+          & (Join-Path $protocBin "protoc.exe") --version
       - name: Initialize
         run: just init
       - name: Scan Cargo cache for known malicious crates

@@ -19,11 +19,14 @@
   <url type="vcs-browser">https://github.com/Akkitto/Tauridium</url>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/Akkitto/Tauridium/v1.1.0/data/screenshots/tauridium-0.8.0-main.png</image>
+      <image>https://raw.githubusercontent.com/Akkitto/Tauridium/v1.2.0/data/screenshots/tauridium-0.8.0-main.png</image>
       <caption>Tauridium sign-in and local accountless start screen</caption>
     </screenshot>
   </screenshots>
   <releases>
+    <release version="1.2.0" date="2026-12-27">
+      <description><p>Add built-in native Signal Messenger support via presage and improve Windows classic menu bar theme synchronization.</p></description>
+    </release>
     <release version="1.1.0" date="2026-12-23">
       <description><p>Add Settings and workspace search, Recent Downloads and background performance controls. Improve Windows menus and restore sidebar icons for imported websites.</p></description>
     </release>

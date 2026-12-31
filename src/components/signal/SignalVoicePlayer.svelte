@@ -110,6 +110,7 @@
     }
 
     .voice-play-btn {
+        font-family: inherit;
         width: 30px;
         height: 30px;
         flex: 0 0 auto;

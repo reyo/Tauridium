@@ -122,6 +122,7 @@
     }
 
     .emoji-search {
+        font-family: inherit;
         flex: 1;
         min-width: 0;
         padding: 5px 8px;

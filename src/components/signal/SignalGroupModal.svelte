@@ -727,6 +727,7 @@
     }
 
     .icon-btn {
+        font-family: inherit;
         background: transparent;
         border: 1px solid var(--border);
         color: var(--text);

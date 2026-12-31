@@ -435,6 +435,7 @@
 
     .gif-search,
     .key-input {
+        font-family: inherit;
         flex: 1;
         min-width: 0;
         height: 32px;
