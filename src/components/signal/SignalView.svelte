@@ -1175,6 +1175,7 @@
     }
 
     function handleComposerPaste(event: ClipboardEvent) {
+        if (sending) return;
         const items = event.clipboardData?.items;
         if (!items) return;
         const files: File[] = [];
@@ -1777,6 +1778,14 @@
         notifyTypingActivity();
     }
 
+    function focusComposer() {
+        void tick().then(() => {
+            if (active && selectedThreadId && !recordingVoice) {
+                composerEl?.focus();
+            }
+        });
+    }
+
     async function handleSend() {
         const threadId = selectedThreadId;
         const rawDraft = draft;
@@ -1816,6 +1825,7 @@
                 actionError = `${err}`;
             } finally {
                 sending = false;
+                focusComposer();
             }
             return;
         }
@@ -1931,6 +1941,7 @@
             actionError = `${err}`;
         } finally {
             sending = false;
+            focusComposer();
         }
     }
 
@@ -1964,10 +1975,12 @@
             );
         } finally {
             sending = false;
+            focusComposer();
         }
     }
 
     function onComposerKeydown(event: KeyboardEvent) {
+        if (sending) return;
         if ((event.ctrlKey || event.metaKey) && !event.altKey) {
             const key = event.key.toLowerCase();
             if (!event.shiftKey && key === "b") {
@@ -2123,6 +2136,7 @@
             flashHeaderSaved();
         } finally {
             pollBusy = false;
+            focusComposer();
         }
     }
 
@@ -2166,6 +2180,7 @@
             ensureMediaAttachments([sent]);
         }
         await scrollToBottom();
+        focusComposer();
     }
 
     async function handleSaveAttachmentAs(
@@ -4715,11 +4730,12 @@
                                     oninput={handleComposerInput}
                                     onkeydown={onComposerKeydown}
                                     onpaste={handleComposerPaste}
-                                    disabled={sending}
+                                    readonly={sending}
                                 ></textarea>
                                 <button
                                     class="primary-btn send-btn"
                                     type="button"
+                                    onmousedown={(e) => e.preventDefault()}
                                     onclick={handleSend}
                                     disabled={sending || (!draft.trim() && (!!editTarget || pendingAttachments.length === 0))}
                                 >
