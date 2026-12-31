@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.5.1] - 2026-12-31
+
+### Fixed
+
+- Keep keyboard focus in the Signal message composer after sending or editing messages, GIFs, stickers, and polls.
+
 ## [1.5.0] - 2026-12-27
 
 ### Added
