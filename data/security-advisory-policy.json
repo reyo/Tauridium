@@ -252,6 +252,16 @@
       "expires": "2027-01-31",
       "status": "reviewed-scoped-mitigation",
       "reason": "Reviewed 31 December 2026 against official RustSec database b1fd8199785fb279bef79ef8ed84b4f5aebe0099. Transitive dependency pulled via postcard 1.2.0 under presage/libsignal; Tauridium never directly invokes affected heapless APIs."
+    },
+    {
+      "lock": "src-tauri/Cargo.lock",
+      "id": null,
+      "package": "field-offset",
+      "version": "0.3.6",
+      "kind": "yanked",
+      "expires": "2027-01-31",
+      "status": "reviewed-yanked-crate",
+      "reason": "Reviewed 31 December 2026 against crates.io and official RustSec database b1fd8199785fb279bef79ef8ed84b4f5aebe0099. Upstream gtk 0.18.2 pulls field-offset 0.3.6 (yanked after 0.3.8 release on 27 December 2026 with no security advisory). Retained briefly to preserve the exact audited lock and Nix vendor hash pending coordinated GTK/lockfile refresh."
     }
   ]
 }
